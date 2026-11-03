@@ -97,7 +97,13 @@ function getDestination(role: UserRole): string {
   if (role === "admin" || role === "super_admin") {
     return "/admin/dashboard";
   }
-  return role === "practitioner" || role === "assistant" ? "/pro" : "/";
+  const home = role === "practitioner" || role === "assistant" ? "/pro" : "/";
+  // Return to the page that sent the user here (e.g. a course link from an email), when it belongs to their area.
+  const next = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("next");
+  if (next && /^\/(?!\/)[^\s\\]*$/.test(next) && !next.startsWith("/login") && (home === "/pro" ? next.startsWith("/pro") : !next.startsWith("/pro") && !next.startsWith("/admin"))) {
+    return next;
+  }
+  return home;
 }
 
 export default function LoginPage() {
@@ -218,6 +224,12 @@ export default function LoginPage() {
       setDisplayRole((current) => (current === "doctor" ? "patient" : "doctor"));
     }, 4000);
     return () => clearInterval(interval);
+  }, []);
+
+  // Coming from "Create account" with an email that already has an account: pre-fill it.
+  useEffect(() => {
+    const fromLink = new URLSearchParams(window.location.search).get("email")?.trim().toLowerCase();
+    if (fromLink && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromLink)) setEmail(fromLink);
   }, []);
 
   // Redirect users who are already logged in.
