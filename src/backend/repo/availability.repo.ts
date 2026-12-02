@@ -271,18 +271,13 @@ export class AvailabilityRepository {
         .filter((slot: any) => slot.status === "open")
         .map((slot: any) => slot.id);
 
-      if (openSlotIds.length > 0) {
-        const { error } = await supabase
-          .from("slots")
-          .delete()
-          .in("id", openSlotIds);
-
-        if (error) {
-          console.error(
-            "[AvailabilityRepository] Failed to delete stale slots:",
-            error.message,
-          );
-        }
+      try {
+        await this.retireStaleSlots(supabase, openSlotIds);
+      } catch (error: any) {
+        console.error(
+          "[AvailabilityRepository] Failed to remove stale slots:",
+          error?.message ?? error,
+        );
       }
 
       return [];
@@ -475,18 +470,30 @@ export class AvailabilityRepository {
       )
       .map((slot: any) => slot.id);
 
-    if (staleSlotIds.length > 0) {
+    await this.retireStaleSlots(supabase, staleSlotIds);
+
+    // A slot retired earlier (status "blocked") that fits the current hours again,
+    // e.g. after the doctor goes back to regular hours, is offered again.
+    const reopenIds = (initialSlots ?? [])
+      .filter(
+        (slot: any) =>
+          slot.status === "blocked" &&
+          candidateKeys.has(`${slot.start_time.slice(0, 5)}_${slot.mode}`) &&
+          !bookedTimes.has(slot.start_time.slice(0, 5)),
+      )
+      .map((slot: any) => slot.id);
+
+    if (reopenIds.length > 0) {
       const { error } = await supabase
         .from("slots")
-        .delete()
-        .in("id", staleSlotIds);
+        .update({ status: "open" })
+        .in("id", reopenIds);
 
       if (error) {
         console.error(
-          "[AvailabilityRepository] Stale slot deletion failed:",
+          "[AvailabilityRepository] Reopening slots failed:",
           error.message,
         );
-        throw error;
       }
     }
 
@@ -546,6 +553,67 @@ export class AvailabilityRepository {
       fee: Math.round((slot.fee ?? 0) / 100),
       status: slot.status,
     }));
+  }
+
+  /**
+   * Remove open slots that no longer fit the doctor's hours for that date.
+   *
+   * A slot can still be linked from an appointment (appointments.slot_id), for
+   * example after that appointment was cancelled and the slot reopened. Deleting
+   * such a slot violates appointments_slot_id_fkey, which used to fail the whole
+   * slot request with a 500 and showed patients no slots at all for that date.
+   * Linked slots are marked "blocked" instead (hidden from booking, history kept);
+   * the rest are deleted.
+   */
+  private static async retireStaleSlots(supabase: any, slotIds: string[]): Promise<void> {
+    if (slotIds.length === 0) return;
+
+    const { data: linked, error: linkError } = await supabase
+      .from("appointments")
+      .select("slot_id")
+      .in("slot_id", slotIds);
+
+    if (linkError) {
+      console.error(
+        "[AvailabilityRepository] Linked appointment lookup failed:",
+        linkError.message,
+      );
+      throw linkError;
+    }
+
+    const linkedIds = new Set((linked ?? []).map((row: any) => row.slot_id));
+    const toBlock = slotIds.filter((id) => linkedIds.has(id));
+    const toDelete = slotIds.filter((id) => !linkedIds.has(id));
+
+    if (toBlock.length > 0) {
+      const { error } = await supabase
+        .from("slots")
+        .update({ status: "blocked" })
+        .in("id", toBlock);
+
+      if (error) {
+        console.error(
+          "[AvailabilityRepository] Blocking stale slots failed:",
+          error.message,
+        );
+        throw error;
+      }
+    }
+
+    if (toDelete.length > 0) {
+      const { error } = await supabase
+        .from("slots")
+        .delete()
+        .in("id", toDelete);
+
+      if (error) {
+        console.error(
+          "[AvailabilityRepository] Stale slot deletion failed:",
+          error.message,
+        );
+        throw error;
+      }
+    }
   }
 
   static async getSchedules(
