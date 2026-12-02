@@ -15,6 +15,8 @@ export type FollowUpSlot = { date: string; time: string };
 export type VisitWithFollowUp = {
   practitionerId?: string | null;
   followUpInstructions?: string | null;
+  /** True when the appointment booked for this follow-up was cancelled. */
+  followUpCancelled?: boolean;
 };
 
 export function parseFollowUpSlot(text: string | null | undefined): FollowUpSlot | null {
@@ -57,6 +59,6 @@ export function ownFollowUp(
   const slot = parseFollowUpSlot(own.followUpInstructions);
   return {
     instructions: stripFollowUpTag(own.followUpInstructions),
-    slot: slot && isUpcomingFollowUp(slot.date, today) ? slot : null,
+    slot: slot && !own.followUpCancelled && isUpcomingFollowUp(slot.date, today) ? slot : null,
   };
 }

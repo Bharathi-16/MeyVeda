@@ -1,5 +1,17 @@
 import { createClient } from "@/shared/db/supabase.server";
 
+/** "11:05 AM" / "14:30" -> "HH:MM:00". */
+function to24HourTime(t: string): string {
+  const match = t.match(/(\d+):(\d+)\s*(am|pm)?/i);
+  if (!match) return "00:00:00";
+  let h = parseInt(match[1]);
+  const m = match[2];
+  const mod = match[3]?.toLowerCase();
+  if (mod === "pm" && h < 12) h += 12;
+  if (mod === "am" && h === 12) h = 0;
+  return `${h.toString().padStart(2, "0")}:${m}:00`;
+}
+
 function formatTime(timeStr: string): string {
   if (!timeStr) return "";
   const [h, m] = timeStr.split(":");
@@ -578,16 +590,7 @@ export class ConsultationRepository {
       }
     }
 
-    const get24H = (t: string) => {
-      const match = t.match(/(\d+):(\d+)\s*(am|pm)?/i);
-      if (!match) return "00:00:00";
-      let h = parseInt(match[1]);
-      const m = match[2];
-      const mod = match[3]?.toLowerCase();
-      if (mod === 'pm' && h < 12) h += 12;
-      if (mod === 'am' && h === 12) h = 0;
-      return `${h.toString().padStart(2, '0')}:${m}:00`;
-    };
+    const get24H = to24HourTime;
 
     const upcomingCalls: any[] = [];
 
@@ -695,6 +698,25 @@ export class ConsultationRepository {
       if (matches.length === 0) return true;
       return matches.some((a: any) => a.status !== "cancelled");
     });
+  }
+
+  /**
+   * Sets `followUpCancelled: true` on visits whose "[Upcoming Session Fixed: ...]"
+   * session has only cancelled appointments.
+   */
+  private static async markCancelledFollowUps(supabase: any, visits: any[], patientId: string): Promise<any[]> {
+    const calls = visits
+      .map((v) => {
+        const m = String(v.followUpInstructions ?? "").match(/\[Upcoming Session Fixed: (.*?) at (.*?)\]/);
+        return m && v.practitionerId
+          ? { visitId: v.id, patientId, practitionerId: v.practitionerId, date: m[1].trim(), time: m[2].trim() }
+          : null;
+      })
+      .filter(Boolean) as any[];
+    if (calls.length === 0) return visits;
+    const active = new Set((await this.withoutCancelledSessions(supabase, calls, to24HourTime)).map((c) => c.visitId));
+    const cancelled = new Set(calls.filter((c) => !active.has(c.visitId)).map((c) => c.visitId));
+    return cancelled.size === 0 ? visits : visits.map((v) => (cancelled.has(v.id) ? { ...v, followUpCancelled: true } : v));
   }
 
   static async getPatientIntakeDetails(id: string, appointmentId?: string | null): Promise<any> {
@@ -1011,6 +1033,10 @@ export class ConsultationRepository {
           attachments: emr.emr_attachments || [],
         };
       });
+
+      // A follow-up whose appointment was cancelled must not be offered again
+      // on the next consultation form (the tag stays in the prescription text).
+      visits = await this.markCancelledFollowUps(supabase, visits, cleanId);
 
       const vitalsList = visits
         .filter((v) => v.vitals)

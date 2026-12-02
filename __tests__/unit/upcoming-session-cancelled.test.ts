@@ -57,3 +57,36 @@ describe("upcoming fixed sessions vs cancelled appointments", () => {
     expect(out).toHaveLength(1);
   });
 });
+
+import { ownFollowUp } from "@/shared/appointments/follow-up";
+
+describe("consultation form follow-up pre-fill", () => {
+  const visit = (extra: any = {}) => ({
+    id: "v1", practitionerId: "d1",
+    followUpInstructions: "[Upcoming Session Fixed: 2026-12-03 at 11:05 AM]\n\nReturn empty stomach",
+    ...extra,
+  });
+
+  it("marks a visit whose follow-up appointment was cancelled", async () => {
+    const out = await (ConsultationRepository as any).markCancelledFollowUps(
+      fakeDb([{ patient_id: "p1", practitioner_id: "d1", scheduled_date: "2026-12-03", scheduled_time: "11:05:00", status: "cancelled" }]),
+      [visit()], "p1",
+    );
+    expect(out[0].followUpCancelled).toBe(true);
+  });
+
+  it("leaves a still-booked follow-up alone", async () => {
+    const out = await (ConsultationRepository as any).markCancelledFollowUps(
+      fakeDb([{ patient_id: "p1", practitioner_id: "d1", scheduled_date: "2026-12-03", scheduled_time: "11:05:00", status: "scheduled" }]),
+      [visit()], "p1",
+    );
+    expect(out[0].followUpCancelled).toBeUndefined();
+  });
+
+  it("does not pre-fill the slot of a cancelled follow-up, but keeps the notes", () => {
+    const own = ownFollowUp([visit({ followUpCancelled: true })], "d1", "2026-12-02");
+    expect(own?.slot).toBeNull();
+    expect(own?.instructions).toBe("Return empty stomach");
+    expect(ownFollowUp([visit()], "d1", "2026-12-02")?.slot).toEqual({ date: "2026-12-03", time: "11:05 AM" });
+  });
+});

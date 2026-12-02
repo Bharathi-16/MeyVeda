@@ -329,10 +329,14 @@ export class AvailabilityRepository {
       { data: prescriptions, error: prescriptionError },
       { data: appointmentsByPractitioner, error: appointmentError },
       { data: appointmentsByProfile, error: appointmentProfileError },
-    ] = await Promise.all([
+      { data: cancelledAppointments },
+    ] = await (() => {
+      // Used inside a PostgREST .or() filter, so only a plain UUID is allowed.
+      const safeId = /^[0-9a-f-]{36}$/i.test(practitionerId) ? practitionerId : "00000000-0000-0000-0000-000000000000";
+      return Promise.all([
       supabase
         .from("prescriptions")
-        .select("lifestyle_advice")
+        .select("lifestyle_advice, patient_id")
         .eq("practitioner_id", practitionerId)
         .like(
           "lifestyle_advice",
@@ -353,7 +357,16 @@ export class AvailabilityRepository {
         .eq("doctor_profile_id", practitionerId)
         .eq("scheduled_date", date)
         .neq("status", "cancelled"),
-    ]);
+      // Cancelled bookings, so a "[Upcoming Session Fixed: ...]" line left in a
+      // prescription doesn't keep blocking a time whose appointment was cancelled.
+      supabase
+        .from("appointments")
+        .select("patient_id, scheduled_time")
+        .or(`practitioner_id.eq.${safeId},doctor_profile_id.eq.${safeId}`)
+        .eq("scheduled_date", date)
+        .eq("status", "cancelled"),
+      ]);
+    })();
 
     if (appointmentProfileError) {
       console.error(
@@ -386,6 +399,14 @@ export class AvailabilityRepository {
         (match = pattern.exec(prescription.lifestyle_advice)) !== null
       ) {
         const start = timeToMinutes(match[1]);
+        const wasCancelled = (cancelledAppointments ?? []).some(
+          (a: any) =>
+            a.patient_id === prescription.patient_id &&
+            a.scheduled_time &&
+            timeToMinutes(a.scheduled_time) === start,
+        );
+        // Still blocked if a live booking exists at that time (checked below).
+        if (wasCancelled) continue;
         blockedIntervals.push({ start, end: start + duration });
       }
     }
@@ -473,11 +494,17 @@ export class AvailabilityRepository {
     await this.retireStaleSlots(supabase, staleSlotIds);
 
     // A slot retired earlier (status "blocked") that fits the current hours again,
-    // e.g. after the doctor goes back to regular hours, is offered again.
+    // e.g. after the doctor goes back to regular hours, is offered again. So is a
+    // slot still marked "booked" whose appointment was cancelled (no live booking
+    // remains at that time).
     const reopenIds = (initialSlots ?? [])
       .filter(
         (slot: any) =>
-          slot.status === "blocked" &&
+          (slot.status === "blocked" ||
+            (slot.status === "booked" &&
+              (cancelledAppointments ?? []).some(
+                (a: any) => a.scheduled_time && timeToMinutes(a.scheduled_time) === timeToMinutes(slot.start_time),
+              ))) &&
           candidateKeys.has(`${slot.start_time.slice(0, 5)}_${slot.mode}`) &&
           !bookedTimes.has(slot.start_time.slice(0, 5)),
       )
