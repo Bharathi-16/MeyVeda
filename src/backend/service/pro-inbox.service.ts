@@ -1,4 +1,5 @@
 import "server-only";
+import { MessageVisibilityRepository } from "../repo/message-visibility.repo";
 
 import { ProInboxRepository, type InboxThread } from "../repo/pro-inbox.repo";
 import { AuthUser } from "@/shared/auth/auth.types";
@@ -19,6 +20,7 @@ export class ProInboxService {
     );
     if (!practitionerId) return [];
 
-    return ProInboxRepository.getInboxForPractitioner(practitionerId);
+    const hidden = await MessageVisibilityRepository.hiddenIds(authUser.id, "bounded");
+    return ProInboxRepository.getInboxForPractitioner(practitionerId, hidden);
   }
 }

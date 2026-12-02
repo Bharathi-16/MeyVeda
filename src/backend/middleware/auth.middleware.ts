@@ -6,6 +6,7 @@
  */
 import { NextRequest } from "next/server";
 import { verifyToken, TokenPayload } from "@/lib/jwt";
+import { getAccountStatus } from "@/shared/auth/account-status";
 
 export type AuthInfo = TokenPayload;
 
@@ -15,13 +16,19 @@ export type AuthInfo = TokenPayload;
  * Returns null if no valid auth cookie is present or token is expired.
  */
 export async function getAuthFromRequest(req: NextRequest): Promise<AuthInfo | null> {
+  return withLiveAccountCheck(await getTokenAuth(req));
+}
+
+async function getTokenAuth(req: NextRequest): Promise<AuthInfo | null> {
   const token = req.cookies.get("access_token")?.value;
   if (token) {
     const payload = await verifyToken(token);
     if (payload && payload.type === "access") return payload;
   }
 
-  // Fallback to refresh_token if access_token is expired or missing
+  // Fallback to refresh_token if access_token is expired or missing.
+  // The client never calls /api/auth/refresh, so this keeps sessions alive past the
+  // 15-minute access token; withLiveAccountCheck makes it safe against suspension.
   const refreshToken = req.cookies.get("refresh_token")?.value;
   if (refreshToken) {
     const refreshPayload = await verifyToken(refreshToken);
@@ -40,6 +47,17 @@ export async function getAuthFromRequest(req: NextRequest): Promise<AuthInfo | n
 }
 
 /**
+ * Reject tokens for suspended or deleted accounts and use the current role from
+ * the database, so suspension and role changes apply within ~30 seconds.
+ */
+async function withLiveAccountCheck(auth: AuthInfo | null): Promise<AuthInfo | null> {
+  if (!auth?.id) return auth;
+  const status = await getAccountStatus(auth.id);
+  if (!status.active) return null;
+  return status.role ? { ...auth, role: status.role } : auth;
+}
+
+/**
  * Extract and verify a JWT Bearer token from the Authorization header.
  * Useful for mobile apps or external API clients that don't use cookies.
  * Returns the decoded payload or null.
@@ -52,7 +70,7 @@ export async function verifyBearerToken(req: NextRequest): Promise<AuthInfo | nu
   const payload = await verifyToken(token);
   
   if (!payload || payload.type !== "access") return null;
-  return payload;
+  return withLiveAccountCheck(payload);
 }
 
 /**

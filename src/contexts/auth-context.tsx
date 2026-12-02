@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
+import { toast } from "react-hot-toast";
 
 export type UserRole = "patient" | "practitioner" | "admin" | "super_admin" | "assistant";
 
@@ -12,6 +13,8 @@ export interface AuthUser {
   role: UserRole;
   name: string;
   abhaLinked: boolean;
+  /** Real ABHA address from abha_links; absent when not linked. */
+  abhaAddress?: string;
   email?: string;
   dob?: string;
   gender?: string;
@@ -56,10 +59,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
+    // Clear the HttpOnly session cookies first. Only clear the screen once the
+    // server confirms, so a failed request never leaves someone looking signed
+    // out while their session is still active.
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      const res = await fetch("/api/auth/logout", { method: "POST", signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`Logout failed (${res.status})`);
+    } catch (err) {
+      console.error("Sign out failed:", err);
+      toast.error("Couldn't sign you out. Please check your connection and try again.");
+      return;
+    }
     setUser(null);
     localStorage.removeItem(STORAGE_KEY);
-    // Call backend to clear HttpOnly cookies
-    await fetch("/api/auth/logout", { method: "POST" });
     router.push("/login");
   }, [router]);
 

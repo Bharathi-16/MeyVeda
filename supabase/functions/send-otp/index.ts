@@ -1,3 +1,4 @@
+import { SITE_NAME } from "../_shared/site.ts";
 import nodemailer from "nodemailer";
 import { createClient } from "@supabase/supabase-js";
 import { corsHeaders } from "../_shared/cors.ts";
@@ -55,6 +56,13 @@ function generateOtp(): string {
   return String(100_000 + (randomValues[0] % otpRange));
 }
 
+async function otpForStorage(email: string, otp: string, pepper: string): Promise<string> {
+  if (!pepper) return otp;
+  const data = new TextEncoder().encode(`${email.trim().toLowerCase()}:${otp.trim()}:${pepper}`);
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  return "sha256:" + Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 Deno.serve(async (request: Request): Promise<Response> => {
   if (request.method === "OPTIONS") {
     return new Response("ok", {
@@ -74,6 +82,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
   let normalizedEmail = "";
   let generatedOtp = "";
+  let storedOtp = "";
   let expiresAt = "";
   let otpStored = false;
 
@@ -146,6 +155,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
     );
 
     generatedOtp = generateOtp();
+    // Store a peppered hash, not the code itself (same format as src/shared/auth/otp-hash.ts).
+    // Without OTP_PEPPER the plain code is stored, as before.
+    storedOtp = await otpForStorage(normalizedEmail, generatedOtp, Deno.env.get("OTP_PEPPER") ?? "");
 
     expiresAt = new Date(
       Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000,
@@ -162,7 +174,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
       .insert({
         email: normalizedEmail,
         purpose: OTP_PURPOSE,
-        otp: generatedOtp,
+        otp: storedOtp,
         expires_at: expiresAt,
       });
 
@@ -203,12 +215,12 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
     try {
       const emailResult = await transporter.sendMail({
-        from: `"MeyVeda" <${gmailUser}>`,
+        from: `"${SITE_NAME}" <${gmailUser}>`,
         to: normalizedEmail,
-        subject: "Your MeyVeda OTP verification code",
+        subject: `Your ${SITE_NAME} OTP verification code`,
 
         text: [
-          "Welcome to MeyVeda.",
+          `Welcome to ${SITE_NAME}.`,
           "",
           `Your verification code is: ${generatedOtp}`,
           "",
@@ -218,7 +230,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
           "If you did not request this code, ignore this email.",
           "",
           "Regards,",
-          "MeyVeda Team",
+          `${SITE_NAME} Team`,
         ].join("\n"),
 
         html: `
@@ -251,7 +263,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
                   margin: 0 0 16px;
                   color: #166534;
                 ">
-                  MeyVeda verification
+                  ${SITE_NAME} verification
                 </h2>
 
                 <p style="
@@ -299,7 +311,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
                 <p style="margin-bottom: 0;">
                   Regards,<br />
-                  <strong>MeyVeda Team</strong>
+                  <strong>${SITE_NAME} Team</strong>
                 </p>
               </div>
             </body>
@@ -331,7 +343,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
         .delete()
         .eq("email", normalizedEmail)
         .eq("purpose", OTP_PURPOSE)
-        .eq("otp", generatedOtp)
+        .eq("otp", storedOtp)
         .eq("expires_at", expiresAt);
 
       if (cleanupError) {

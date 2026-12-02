@@ -11,6 +11,7 @@ import {
 import { AuthUser } from "@/shared/auth/auth.types";
 import { ForbiddenError, ValidationError } from "@/shared/api/api-error";
 import { createClient } from "@/shared/db/supabase.server";
+import { notifyInApp } from "@/backend/service/in-app-notification.service";
 
 const VALID_STATUSES: AssistantStatus[] = ["pending", "approved", "rejected", "suspended"];
 
@@ -48,7 +49,22 @@ export class AssistantService {
   static async onboardAssistant(input: CreateAssistantInput): Promise<string> {
     if (!input.fullName?.trim()) throw new ValidationError("Full name is required");
     if (!input.practitionerId) throw new ValidationError("Please select the doctor you assist");
-    return AssistantRepository.createAssistant(input);
+    const userId = await AssistantRepository.createAssistant(input);
+
+    // Tell the doctor there's a request waiting (best-effort; never blocks sign-up).
+    const { data: prac } = await (createClient() as any)
+      .from("practitioners")
+      .select("user_id")
+      .eq("id", input.practitionerId)
+      .maybeSingle();
+    await notifyInApp({
+      userId: prac?.user_id,
+      title: "Assistant Access Request",
+      body: `${input.fullName.trim()} has asked to assist you. Review the request on your Assistants page.`,
+      deepLink: "/pro/assistants",
+    });
+
+    return userId;
   }
 
   static async listMyAssistants(authUser: AuthUser): Promise<AssistantRecord[]> {

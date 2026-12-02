@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createClient } from "@/shared/db/supabase.server";
+import { AvailabilityRepository } from "./availability.repo";
 
 /* -------------------------------------------------------------------------- */
 /*                                   Types                                    */
@@ -26,58 +27,77 @@ export type AppointmentDbRow = {
   cancellation_reason: string | null;
   cancelled_at: string | null;
 
+  video_status: string | null;
+  session_ended_at: string | null;
+  missed_by: string | null;
+  patient_joined_at: string | null;
+
+  patient_id?: string | null;
+  family_member_id?: string | null;
+  patient?: { full_name: string | null } | { full_name: string | null }[] | null;
+  family_member?:
+  | { full_name: string | null; relationship: string | null }
+  | { full_name: string | null; relationship: string | null }[]
+  | null;
+
   slot:
-    | {
-        fee: number | null;
-      }
-    | {
-        fee: number | null;
-      }[]
-    | null;
+  | {
+    fee: number | null;
+  }
+  | {
+    fee: number | null;
+  }[]
+  | null;
 
   practitioner:
-    | {
-        id: string;
-        full_name: string | null;
-        specializations: string[] | null;
-        disciplines: string[] | null;
-        base_video_fee: number | null;
-        base_clinic_fee: number | null;
-      }
-    | {
-        id: string;
-        full_name: string | null;
-        specializations: string[] | null;
-        disciplines: string[] | null;
-        base_video_fee: number | null;
-        base_clinic_fee: number | null;
-      }[]
-    | null;
+  | {
+    id: string;
+    full_name: string | null;
+    specializations: string[] | null;
+    qualifications?: string[] | null;
+    disciplines: string[] | null;
+    base_video_fee: number | null;
+    base_clinic_fee: number | null;
+    slot_duration_min: number | null;
+    buffer_min: number | null;
+  }
+  | {
+    id: string;
+    full_name: string | null;
+    specializations: string[] | null;
+    qualifications?: string[] | null;
+    disciplines: string[] | null;
+    base_video_fee: number | null;
+    base_clinic_fee: number | null;
+    slot_duration_min: number | null;
+    buffer_min: number | null;
+  }[]
+  | null;
 
   consultation:
+  | {
+    id: string;
+    rating:
     | {
-        id: string;
-        rating:
-          | {
-              stars: number | null;
-            }
-          | {
-              stars: number | null;
-            }[]
-          | null;
-      }
+      stars: number | null;
+    }
     | {
-        id: string;
-        rating:
-          | {
-              stars: number | null;
-            }
-          | {
-              stars: number | null;
-            }[]
-          | null;
-      }[]
+      stars: number | null;
+    }[]
     | null;
+  }
+  | {
+    id: string;
+    rating:
+    | {
+      stars: number | null;
+    }
+    | {
+      stars: number | null;
+    }[]
+    | null;
+  }[]
+  | null;
 };
 
 export type AppointmentOwnershipRow = {
@@ -107,14 +127,66 @@ export type AppointmentVideoRow = {
   session_started_at: string | null;
   session_ended_at: string | null;
   duration_min: number | null;
+
+  patient_joined_at: string | null;
+  practitioner_joined_at: string | null;
+
+  patient:
+  | { full_name: string | null }
+  | { full_name: string | null }[]
+  | null;
+
+  practitioner:
+  | {
+    user_id: string | null;
+    full_name: string | null;
+    specializations: string[] | null;
+    disciplines: string[] | null;
+    slot_duration_min: number | null;
+    buffer_min: number | null;
+  }
+  | {
+    user_id: string | null;
+    full_name: string | null;
+    specializations: string[] | null;
+    disciplines: string[] | null;
+    slot_duration_min: number | null;
+    buffer_min: number | null;
+  }[]
+  | null;
 };
 
 type SlotAppointmentData = {
   practitioner_id: string;
-  date: string;
+  slot_date: string;
   start_time: string;
-  duration_min: number | null;
+  end_time: string | null;
 };
+
+function computeSlotDurationMinutes(
+  startTime: string,
+  endTime: string | null,
+): number {
+  if (!endTime) {
+    return 30;
+  }
+
+  const [startH, startM] = startTime.split(":").map(Number);
+  const [endH, endM] = endTime.split(":").map(Number);
+
+  if (
+    Number.isNaN(startH) ||
+    Number.isNaN(startM) ||
+    Number.isNaN(endH) ||
+    Number.isNaN(endM)
+  ) {
+    return 30;
+  }
+
+  const minutes = endH * 60 + endM - (startH * 60 + startM);
+
+  return minutes > 0 ? minutes : 30;
+}
 
 /* -------------------------------------------------------------------------- */
 /*                              Select statements                             */
@@ -130,6 +202,19 @@ const APPOINTMENT_SELECT = `
   duration_min,
   cancellation_reason,
   cancelled_at,
+  video_status,
+  session_ended_at,
+  missed_by,
+  patient_joined_at,
+  patient_id,
+  family_member_id,
+  patient:patients (
+    full_name
+  ),
+  family_member:family_members (
+    full_name,
+    relationship
+  ),
   slot:slots (
     fee
   ),
@@ -137,9 +222,12 @@ const APPOINTMENT_SELECT = `
     id,
     full_name,
     specializations,
+    qualifications,
     disciplines,
     base_video_fee,
-    base_clinic_fee
+    base_clinic_fee,
+    slot_duration_min,
+    buffer_min
   ),
   consultation:consultations (
     id,
@@ -162,7 +250,11 @@ const VIDEO_APPOINTMENT_SELECT = `
   video_status,
   session_started_at,
   session_ended_at,
-  duration_min
+  duration_min,
+  patient_joined_at,
+  practitioner_joined_at,
+  patient:patients ( full_name ),
+  practitioner:practitioners ( user_id, full_name, specializations, disciplines, slot_duration_min, buffer_min )
 `;
 
 /* -------------------------------------------------------------------------- */
@@ -234,6 +326,45 @@ export class AppointmentsRepository {
     userId: string,
   ): Promise<string | null> {
     return this.getDoctorIdFromUserId(userId);
+  }
+
+  /**
+   * Whether the account owner (ownerPatientId) may act on an appointment
+   * booked under appointmentPatientId: their own, or one of their active
+   * family members' (family members have no login — the owner joins,
+   * cancels and follows up on their behalf).
+   */
+  static async isOwnOrFamilyPatient(
+    ownerPatientId: string,
+    appointmentPatientId: string,
+  ): Promise<boolean> {
+    if (ownerPatientId === appointmentPatientId) {
+      return true;
+    }
+
+    const supabase = await createClient();
+
+    const { data, error } = await supabase
+      .from("family_members")
+      .select("id")
+      .eq("owner_patient_id", ownerPatientId)
+      .eq("patient_id", appointmentPatientId)
+      .eq("is_active", true)
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      console.error(
+        "[AppointmentsRepository] Error checking family member ownership:",
+        error.message,
+      );
+
+      throw new Error(
+        "Database error while checking family member access",
+      );
+    }
+
+    return Boolean(data);
   }
 
   /**
@@ -490,9 +621,13 @@ export class AppointmentsRepository {
 
     const { error: notifError } = await supabase.from("notifications").insert({
       user_id: practitionerUserId,
+      channel: "in_app",
       title: "Appointment Cancelled",
       body: `${patientName} cancelled their appointment scheduled on ${formattedDate} at ${formattedTime}.`,
-      type: "appointment_cancelled",
+      // `type` is a reminder enum (appointment_24h, …) — leave it empty.
+      reference_id: appointmentId,
+      reference_type: "appointment",
+      deep_link: "/pro",
       is_read: false,
     });
 
@@ -511,6 +646,8 @@ export class AppointmentsRepository {
   static async getAppointmentEmailDetails(appointmentId: string): Promise<{
     patientEmail: string;
     patientName: string;
+    /** Set when the appointment is for a family member — the email goes to the account owner (patientName). */
+    familyMemberName?: string;
     practitionerName: string;
     scheduledDate: string;
     scheduledTime: string;
@@ -525,6 +662,7 @@ export class AppointmentsRepository {
         mode,
         scheduled_date,
         scheduled_time,
+        patient_id,
         patient:patients ( full_name, user:users ( email ) ),
         practitioner:practitioners ( full_name ),
         slot:slots ( fee )
@@ -545,14 +683,43 @@ export class AppointmentsRepository {
     const slot = Array.isArray(data.slot) ? data.slot[0] : data.slot;
     const patientUser = patient ? (Array.isArray(patient.user) ? patient.user[0] : patient.user) : null;
 
-    const patientEmail = patientUser?.email;
+    let patientEmail: string | undefined = patientUser?.email;
+    let patientName: string = patient?.full_name || "Patient";
+    let familyMemberName: string | undefined;
+
+    // Family members have no login/email of their own — the account owner
+    // who booked on their behalf receives the email, naming the member.
+    if (!patientEmail && data.patient_id) {
+      const { data: familyRow } = await supabase
+        .from("family_members")
+        .select("full_name, owner_patient_id")
+        .eq("patient_id", data.patient_id)
+        .limit(1)
+        .maybeSingle();
+
+      const { data: owner } = familyRow?.owner_patient_id
+        ? await supabase
+            .from("patients")
+            .select("full_name, user:users ( email )")
+            .eq("id", familyRow.owner_patient_id)
+            .maybeSingle()
+        : { data: null };
+      const ownerUser: any = owner ? (Array.isArray(owner.user) ? owner.user[0] : owner.user) : null;
+      if (ownerUser?.email) {
+        patientEmail = ownerUser.email;
+        patientName = owner?.full_name || "Patient";
+        familyMemberName = familyRow?.full_name || patient?.full_name || undefined;
+      }
+    }
+
     if (!patientEmail) {
       return null;
     }
 
     return {
       patientEmail,
-      patientName: patient?.full_name || "Patient",
+      patientName,
+      familyMemberName,
       practitionerName: practitioner?.full_name || "Practitioner",
       scheduledDate: data.scheduled_date,
       scheduledTime: data.scheduled_time,
@@ -577,9 +744,9 @@ export class AppointmentsRepository {
         .from("slots")
         .select(`
           practitioner_id,
-          date,
+          slot_date,
           start_time,
-          duration_min
+          end_time
         `)
         .eq("id", slotId)
         .maybeSingle();
@@ -609,7 +776,7 @@ export class AppointmentsRepository {
       );
     }
 
-    if (!slot.date || !slot.start_time) {
+    if (!slot.slot_date || !slot.start_time) {
       throw new Error(
         "The selected slot does not contain a valid date and time",
       );
@@ -645,6 +812,13 @@ export class AppointmentsRepository {
       );
     }
 
+    // The slot row may predate leave / new hours / paused bookings.
+    await AvailabilityRepository.assertBookable(
+      slot.practitioner_id,
+      slot.slot_date,
+      slot.start_time,
+    );
+
     const { data, error } = await supabase
       .from("appointments")
       .insert({
@@ -663,16 +837,21 @@ export class AppointmentsRepository {
          */
         doctor_profile_id: slot.practitioner_id,
 
-        scheduled_date: slot.date,
+        scheduled_date: slot.slot_date,
         scheduled_time: slot.start_time,
-        duration_min: slot.duration_min ?? 30,
+        duration_min: computeSlotDurationMinutes(
+          slot.start_time,
+          slot.end_time,
+        ),
 
         mode,
         status: "scheduled",
         reason_for_visit: reasonForVisit?.trim() || null,
 
-        video_provider: "jitsi",
-        video_status: "not_started",
+        // Only a video consultation has a call room; in-clinic visits keep the column defaults.
+        ...(mode === "video"
+          ? { video_provider: "jitsi", video_status: "not_started" }
+          : {}),
       })
       .select("id")
       .single();
@@ -700,6 +879,65 @@ export class AppointmentsRepository {
     return {
       id: data.id,
     };
+  }
+
+  /**
+   * Resolve which practitioner a slot belongs to, so a caller can verify
+   * ownership before letting that slot be used to book on someone's behalf.
+   */
+  static async getSlotPractitionerId(
+    slotId: string,
+  ): Promise<string | null> {
+    const supabase = await createClient();
+
+    const { data, error } = await supabase
+      .from("slots")
+      .select("practitioner_id")
+      .eq("id", slotId)
+      .maybeSingle();
+
+    if (error) {
+      console.error(
+        "[AppointmentsRepository] Error resolving slot practitioner:",
+        error.message,
+      );
+
+      throw new Error(
+        "Database error while validating the selected slot",
+      );
+    }
+
+    return (data as { practitioner_id: string | null } | null)
+      ?.practitioner_id ?? null;
+  }
+
+  /**
+   * Verify a patients.id row exists (used when a practitioner books a
+   * follow-up on behalf of a patient they've been treating).
+   */
+  static async patientExists(
+    patientId: string,
+  ): Promise<boolean> {
+    const supabase = await createClient();
+
+    const { data, error } = await supabase
+      .from("patients")
+      .select("id")
+      .eq("id", patientId)
+      .maybeSingle();
+
+    if (error) {
+      console.error(
+        "[AppointmentsRepository] Error checking patient existence:",
+        error.message,
+      );
+
+      throw new Error(
+        "Database error while validating the patient",
+      );
+    }
+
+    return Boolean(data);
   }
 
   /* ------------------------------------------------------------------------ */
@@ -851,7 +1089,7 @@ export class AppointmentsRepository {
             1,
             Math.ceil(
               (now.getTime() - startedAt.getTime()) /
-                60_000,
+              60_000,
             ),
           );
         }

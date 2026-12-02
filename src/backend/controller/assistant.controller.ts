@@ -10,6 +10,8 @@ import { AppError } from "@/shared/api/api-error";
 import { AssistantService } from "../service/assistant.service";
 import { writeAuditLog } from "@/shared/security/audit-log";
 import { getRequestIp, getRequestUserAgent } from "@/shared/security/request-meta";
+import { assertOnboardingAllowed } from "@/shared/auth/onboarding-guard";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 /**
  * GET /api/practitioners/search?q=
@@ -20,7 +22,7 @@ export async function searchDoctors(req: NextRequest) {
     const data = await AssistantService.searchDoctors(q);
     return successResponse(data);
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to search doctors";
+    const message = publicErrorMessage(error, "Failed to search doctors");
     return errorResponse(message, 500);
   }
 }
@@ -37,6 +39,7 @@ export async function onboardAssistant(req: NextRequest) {
   }
 
   try {
+    await assertOnboardingAllowed(req, email, "assistant");
     const userId = await AssistantService.onboardAssistant({ email, phone, fullName, practitionerId });
 
     const tokenPayload = {
@@ -81,7 +84,7 @@ export async function onboardAssistant(req: NextRequest) {
     return successResponse({ success: true, userId });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to create assistant account";
+    const message = publicErrorMessage(error, "Failed to create assistant account");
     return errorResponse(message, statusCode);
   }
 }
@@ -96,7 +99,7 @@ export async function listMyAssistants(req: NextRequest) {
     return successResponse(data);
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to fetch assistants";
+    const message = publicErrorMessage(error, "Failed to fetch assistants");
     return errorResponse(message, statusCode);
   }
 }
@@ -126,7 +129,7 @@ export async function updateAssistantStatusController(
     return successResponse({ success: true });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 400;
-    const message = error instanceof Error ? error.message : "Failed to update assistant status";
+    const message = publicErrorMessage(error, "Failed to update assistant status");
     return errorResponse(message, statusCode);
   }
 }
@@ -142,7 +145,7 @@ export async function adminListAssistants(req: NextRequest) {
     return successResponse(data);
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to fetch assistants";
+    const message = publicErrorMessage(error, "Failed to fetch assistants");
     return errorResponse(message, statusCode);
   }
 }
@@ -169,7 +172,7 @@ export async function adminCreateAssistant(req: NextRequest) {
     return successResponse({ success: true, userId });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 400;
-    const message = error instanceof Error ? error.message : "Failed to create assistant";
+    const message = publicErrorMessage(error, "Failed to create assistant");
     return errorResponse(message, statusCode);
   }
 }
@@ -199,7 +202,7 @@ export async function adminUpdateAssistantStatusController(
     return successResponse({ success: true });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 400;
-    const message = error instanceof Error ? error.message : "Failed to update assistant status";
+    const message = publicErrorMessage(error, "Failed to update assistant status");
     return errorResponse(message, statusCode);
   }
 }

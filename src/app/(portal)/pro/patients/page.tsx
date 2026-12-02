@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/auth-context";
 import { setNavContext } from "@/lib/nav-context-client";
+import { MISSED_BY_LABEL_FOR_DOCTOR, type MissedBy, type PastOutcome } from "@/shared/appointments/attendance";
 async function getRegistryPatients(): Promise<Patient[]> {
   const response = await fetch("/api/registry", {
     method: "GET",
@@ -41,10 +42,17 @@ type AppointmentEntry = {
   dateRaw: string;
   date: string;
   day: string;
+  timeRaw?: string;
   time: string;
-  status: "today" | "upcoming" | "missed";
-  isMissed?: boolean;
+  /** Which tab it sits in. Past = completed, missed or prescription pending. */
+  status: "today" | "upcoming" | "past";
+  pastOutcome?: PastOutcome;
+  inSession?: boolean;
+  missedBy?: MissedBy | null;
+  patientLeft?: boolean;
 };
+
+type BadgeKey = "today" | "upcoming" | "in_session" | PastOutcome;
 
 type FamilyMember = {
   id: string;
@@ -81,17 +89,32 @@ type Patient = {
   upcomingAppointments: AppointmentEntry[];
 };
 
-const STATUS_STYLE: Record<AppointmentEntry["status"], string> = {
+// Same labels and colours as the patient's Appointments page.
+const STATUS_STYLE: Record<BadgeKey, string> = {
   today: "bg-emerald-50 text-emerald-700 border-emerald-100",
   upcoming: "bg-indigo-50 text-indigo-700 border-indigo-100",
+  in_session: "bg-emerald-50 text-emerald-700 border-emerald-100",
+  completed: "bg-slate-100 text-slate-500 border-slate-200",
+  awaiting_notes: "bg-violet-50 text-violet-700 border-violet-100",
   missed: "bg-amber-50 text-amber-700 border-amber-100",
 };
 
-const STATUS_LABEL: Record<AppointmentEntry["status"], string> = {
+const STATUS_LABEL: Record<BadgeKey, string> = {
   today: "Today",
   upcoming: "Upcoming",
+  in_session: "In Session",
+  completed: "Completed",
+  awaiting_notes: "Prescription Pending",
   missed: "Missed",
 };
+
+function badgeFor(appt: AppointmentEntry): BadgeKey {
+  if (appt.status === "past") return appt.pastOutcome ?? "missed";
+  if (appt.inSession) return "in_session";
+  return appt.status;
+}
+
+const apptTime = (a: AppointmentEntry) => new Date(`${a.dateRaw}T${a.timeRaw || "00:00:00"}`).getTime();
 
 export default function PatientsPage() {
   const router = useRouter();
@@ -155,7 +178,7 @@ export default function PatientsPage() {
     const appts = activePatient.upcomingAppointments;
     if (appts.some(a => a.status === "today")) setApptTab("today");
     else if (appts.some(a => a.status === "upcoming")) setApptTab("upcoming");
-    else setApptTab("missed");
+    else setApptTab("past");
   }, [selectedPatientId]);
 
   // Load the selected account owner's family members so the doctor can see
@@ -212,8 +235,11 @@ export default function PatientsPage() {
     setSelectedPatientId(fm.patientId);
   }
 
+  // Today/Upcoming soonest first; Past most recent first.
   const apptsForTab = activePatient
-    ? activePatient.upcomingAppointments.filter(a => a.status === apptTab)
+    ? activePatient.upcomingAppointments
+        .filter(a => a.status === apptTab)
+        .sort((a, b) => (apptTab === "past" ? apptTime(b) - apptTime(a) : apptTime(a) - apptTime(b)))
     : [];
 
   return (
@@ -415,7 +441,7 @@ export default function PatientsPage() {
               {([
                 { id: "today", label: "Today" },
                 { id: "upcoming", label: "Upcoming" },
-                { id: "missed", label: "Past" },
+                { id: "past", label: "Past" },
               ] as { id: AppointmentEntry["status"]; label: string }[]).map((t) => {
                 const count = activePatient.upcomingAppointments.filter(a => a.status === t.id).length;
                 const isActive = apptTab === t.id;
@@ -444,10 +470,12 @@ export default function PatientsPage() {
               <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center shadow-sm">
                 <FileText className="w-8 h-8 text-slate-300 mx-auto mb-3" />
                 <p className="text-sm font-semibold text-slate-700">
-                  No {apptTab === "missed" ? "past" : apptTab} appointments
+                  No {apptTab} appointments
                 </p>
                 <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-                  Once a consultation is completed, it moves out of this queue and into Prescriptions.
+                  {apptTab === "past"
+                    ? "Completed, missed and prescription-pending visits with you will appear here."
+                    : "Appointments this patient books with you will appear here."}
                 </p>
               </div>
             ) : (
@@ -462,11 +490,17 @@ export default function PatientsPage() {
                         <div className="flex items-center gap-3 flex-wrap">
                           <span className="font-semibold text-base text-slate-900">{appt.date}</span>
                           <span className="text-xs text-slate-500 font-medium">{appt.day}</span>
-                          <span className={cn("text-xs font-semibold px-2 py-0.5 rounded-md border uppercase tracking-wide", STATUS_STYLE[appt.isMissed ? "missed" : appt.status])}>
-                            {STATUS_LABEL[appt.isMissed ? "missed" : appt.status]}
+                          <span className={cn("text-xs font-semibold px-2 py-0.5 rounded-md border uppercase tracking-wide", STATUS_STYLE[badgeFor(appt)])}>
+                            {STATUS_LABEL[badgeFor(appt)]}
                           </span>
                         </div>
                         <p className="text-sm text-slate-600 font-medium">{appt.time || "Time not set"}</p>
+                        {appt.pastOutcome === "awaiting_notes" && (
+                          <p className="text-xs font-semibold text-violet-700">Consultation done — save the prescription to complete it</p>
+                        )}
+                        {appt.pastOutcome === "missed" && appt.missedBy && (
+                          <p className="text-xs font-semibold text-amber-700">{appt.patientLeft ? "Patient left before the consultation" : MISSED_BY_LABEL_FOR_DOCTOR[appt.missedBy]}</p>
+                        )}
                       </div>
                     </div>
                   </div>

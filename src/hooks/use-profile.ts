@@ -25,6 +25,11 @@ export type PatientProfile = {
   clinicName?: string | null;
   clinicAddress?: string | null;
   state?: string | null;
+  hprId?: string | null;
+  specializations?: string[];
+  qualifications?: string[];
+  languages?: string[];
+  feeRupees?: number;
 };
 
 export function usePatientProfile(userId: string | undefined) {

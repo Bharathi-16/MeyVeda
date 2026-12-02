@@ -7,6 +7,7 @@
  * Error:   { success: false, message: string, error?: string }
  */
 import { NextResponse } from "next/server";
+import { publicServerErrorMessage } from "@/shared/api/public-error";
 
 export interface ApiSuccessResponse<T = unknown> {
   success: true;
@@ -48,7 +49,10 @@ export function errorResponse(
   status = 500,
   error?: string
 ): NextResponse<ApiErrorResponse> {
-  const body: ApiErrorResponse = { success: false, message };
+  const body: ApiErrorResponse = {
+    success: false,
+    message: status >= 500 ? publicServerErrorMessage(message) : message,
+  };
 
   // Only include internal error detail in development
   if (error && process.env.NODE_ENV !== "production") {

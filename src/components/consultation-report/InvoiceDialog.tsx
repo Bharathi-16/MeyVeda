@@ -1,8 +1,10 @@
 
 "use client";
 
-import { useState } from "react";
-import { Receipt, Download, Mail, Check, X, Loader2 } from "lucide-react";
+import { SITE_NAME } from "@/shared/config/site";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { Receipt, Download, X, Loader2 } from "lucide-react";
 
 type InvoiceData = {
     doctorFeePaise: number;
@@ -29,8 +31,16 @@ export function InvoiceDialog({ consultationId, patientName, doctorName, invoice
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [invoice, setInvoice] = useState<InvoiceData | null>(null);
-    const [sending, setSending] = useState(false);
-    const [sent, setSent] = useState(false);
+
+    // Escape closes the popup, like the app's other dialogs.
+    useEffect(() => {
+        if (!open) return;
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape") setOpen(false);
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [open]);
 
     const handleOpen = async () => {
         setOpen(true);
@@ -49,21 +59,6 @@ export function InvoiceDialog({ consultationId, patientName, doctorName, invoice
         }
     };
 
-    const handleEmailInvoice = async () => {
-        setSending(true);
-        try {
-            const res = await fetch(`/api/consultations/${consultationId}/invoice/send`, { method: "POST" });
-            const json = await res.json();
-            if (!res.ok || !json.success) throw new Error(json.error || "Failed to email invoice");
-            setSent(true);
-            setTimeout(() => setSent(false), 2500);
-        } catch (e: any) {
-            setError(e.message || "Failed to email invoice");
-        } finally {
-            setSending(false);
-        }
-    };
-
     return (
         <>
             <button
@@ -74,7 +69,8 @@ export function InvoiceDialog({ consultationId, patientName, doctorName, invoice
                 Invoice
             </button>
 
-            {open && (
+            {/* Portal to <body> so a parent stacking context (e.g. `relative z-10`) can't put the sidebar on top of the popup. */}
+            {open && typeof document !== "undefined" && createPortal(
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">
                     <div className="bg-white rounded-2xl w-full max-w-4xl shadow-xl max-h-[90vh] overflow-y-auto">
                         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 sticky top-0 bg-white rounded-t-2xl">
@@ -92,20 +88,6 @@ export function InvoiceDialog({ consultationId, patientName, doctorName, invoice
                                 >
                                     <Download className="w-4 h-4" />
                                 </a>
-                                <button
-                                    onClick={handleEmailInvoice}
-                                    disabled={sending || !invoice}
-                                    title="Email Invoice to Patient"
-                                    className="flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors disabled:opacity-50"
-                                >
-                                    {sending ? (
-                                        <Loader2 className="w-4 h-4 animate-spin" />
-                                    ) : sent ? (
-                                        <Check className="w-4 h-4" />
-                                    ) : (
-                                        <Mail className="w-4 h-4" />
-                                    )}
-                                </button>
                                 <button
                                     onClick={() => setOpen(false)}
                                     className="flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors"
@@ -134,7 +116,7 @@ export function InvoiceDialog({ consultationId, patientName, doctorName, invoice
                                     {/* Invoice header */}
                                     <div className="flex justify-between items-start mb-6">
                                         <div>
-                                            <p className="text-lg font-bold text-emerald-600">MeyVeda</p>
+                                            <p className="text-lg font-bold text-emerald-600">{SITE_NAME}</p>
                                             <p className="text-xs text-slate-500">India's First AYUSH Digital Health Platform</p>
                                         </div>
                                         <div className="text-right">
@@ -189,7 +171,8 @@ export function InvoiceDialog({ consultationId, patientName, doctorName, invoice
                             )}
                         </div>
                     </div>
-                </div>
+                </div>,
+                document.body,
             )}
         </>
     );

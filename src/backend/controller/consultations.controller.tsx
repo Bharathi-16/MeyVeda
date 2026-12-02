@@ -1,6 +1,7 @@
 /**
  * Consultations controller — handles PDF generation.
  */
+import { SITE_NAME } from "@/shared/config/site";
 import { NextRequest, NextResponse } from "next/server";
 import { renderToStream } from "@react-pdf/renderer";
 import { ConsultationPdfDocument } from "@/components/consultation-report/ConsultationPdfDocument";
@@ -9,6 +10,8 @@ import { ConsultationService } from "../service/consultation.service";
 import { sendInvoiceEmail } from "../service/consultation-email.helper";
 import { requireAuth } from "@/shared/auth/require-auth";
 import { AppError } from "@/shared/api/api-error";
+import { auditRequest } from "@/shared/security/audit-log";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 /**
  * GET /api/consultations/[id]/pdf — Generate consultation PDF.
@@ -24,9 +27,16 @@ export async function generatePdf(
   try {
     const authUser = await requireAuth(req);
     data = await ConsultationService.getConsultationReportData(authUser, id);
+    // Access to a clinical record is itself an auditable event.
+    auditRequest(req, authUser, {
+      action: "download_consultation_report",
+      module: "health_records",
+      recordId: id,
+      patientId: data?.patient_id ?? undefined,
+    });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to load consultation";
+    const message = publicErrorMessage(error, "Failed to load consultation");
     return new Response(message, { status: statusCode });
   }
 
@@ -48,7 +58,7 @@ export async function generatePdf(
   const dateStr = data.created_at
     ? new Date(data.created_at).toISOString().split("T")[0]
     : "Date";
-  const filename = `MeyVeda_Consultation_${patientName}_${dateStr}.pdf`;
+  const filename = `${SITE_NAME}_Consultation_${patientName}_${dateStr}.pdf`;
 
   // 5. Return PDF
   return new Response(webStream, {
@@ -72,9 +82,15 @@ export async function generateInvoicePdf(
   try {
     const authUser = await requireAuth(req);
     data = await ConsultationService.getConsultationInvoiceData(authUser, id);
+    auditRequest(req, authUser, {
+      action: "download_invoice",
+      module: "health_records",
+      recordId: id,
+      patientId: data?.patient_id ?? undefined,
+    });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to load consultation";
+    const message = publicErrorMessage(error, "Failed to load consultation");
     return new Response(message, { status: statusCode });
   }
 
@@ -93,7 +109,7 @@ export async function generateInvoicePdf(
   const dateStr = data.created_at
     ? new Date(data.created_at).toISOString().split("T")[0]
     : "Date";
-  const filename = `MeyVeda_Invoice_${patientName}_${dateStr}.pdf`;
+  const filename = `${SITE_NAME}_Invoice_${patientName}_${dateStr}.pdf`;
 
   return new Response(webStream, {
     headers: {
@@ -120,7 +136,7 @@ export async function sendInvoiceEmailController(
   } catch (error: unknown) {
     console.error("sendInvoiceEmailController error:", error);
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to send invoice email";
+    const message = publicErrorMessage(error, "Failed to send invoice email");
     return NextResponse.json({ success: false, error: message }, { status: statusCode });
   }
 }

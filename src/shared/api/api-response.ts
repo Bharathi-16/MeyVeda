@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { publicServerErrorMessage } from "./public-error";
 
 export interface ApiResponse<T = unknown> {
   success: boolean;
@@ -22,7 +23,7 @@ export function apiSuccess<T>(data: T, message: string = "Success", status: numb
 export function apiError(message: string, status: number = 500, errorCode?: string, details?: unknown) {
   const response: ApiResponse = {
     success: false,
-    message,
+    message: status >= 500 ? publicServerErrorMessage(message) : message,
     error: {
       code: errorCode || "INTERNAL_ERROR",
       details,

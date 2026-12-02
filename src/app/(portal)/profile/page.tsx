@@ -1,5 +1,8 @@
 "use client";
 
+import { formatPhone } from "@/lib/utils/format";
+import { useProfileCompletion } from "@/hooks/use-profile-completion";
+import { SITE_NAME } from "@/shared/config/site";
 import { useState, useEffect, type ChangeEvent } from "react";
 import Link from "next/link";
 import { LogOut, MapPin, Building2 } from "lucide-react";
@@ -10,8 +13,8 @@ import { useAuth } from "@/contexts/auth-context";
 import { usePatientProfile } from "@/hooks/use-profile";
 import { useDinacharyaTasks } from "@/hooks/use-dinacharya";
 import { usePractitionerAnalytics } from "@/hooks/use-analytics";
-import { useHealthRecords } from "@/hooks/use-emr";
-import { usePatientPrescriptions,usePractitionerPrescriptions } from "@/hooks/use-prescriptions";
+import { usePatientRecordStats } from "@/hooks/use-consultations";
+import { usePractitionerPrescriptions } from "@/hooks/use-prescriptions";
 import { cn } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
 import { useIndiaStates, useIndiaCities } from "@/hooks/use-location";
@@ -58,6 +61,7 @@ function normalizeBloodGroup(b?: string): string {
 
 export default function ProfilePage() {
   const { user, loading, updateUser, logout } = useAuth();
+  const completion = useProfileCompletion();
   const { data: profile } = usePatientProfile(user?.role === "patient" ? user?.id : undefined);
   const { data: assistantProfile, refetch: refetchAssistantProfile } = usePatientProfile(
     user?.role === "assistant" ? user?.id : undefined
@@ -68,8 +72,7 @@ export default function ProfilePage() {
   const { data: dbTasks } = useDinacharyaTasks(user?.role === "patient" ? user?.id : undefined);
 
   // Patient details hooks
-  const { data: patientRecords } = useHealthRecords(user?.role === "patient" ? user?.id : undefined);
-  const { data: patientPrescriptions } = usePatientPrescriptions(user?.role === "patient" ? user?.id : undefined);
+  const { data: patientStats } = usePatientRecordStats(user?.role === "patient" ? user?.id : undefined);
 
   // Practitioner details hooks
   const { data: pracAnalytics } = usePractitionerAnalytics(user?.role === "practitioner" ? user?.id : undefined);
@@ -206,15 +209,13 @@ export default function ProfilePage() {
 
   const isPractitioner = user?.role === "practitioner";
   const isAssistant = user?.role === "assistant";
-  const menuItems = isPractitioner ? PRACTITIONER_MENU : isAssistant ? ASSISTANT_MENU : PATIENT_MENU;
-
-  // Compute Days Active
-  let daysActive = "—";
-  if (user?.role === "patient" && patientRecords) {
-    const dates = patientRecords.map((r) => new Date(r.date).getTime()).filter(Boolean);
-    const earliestDate = dates.length > 0 ? Math.min(...dates) : new Date("2026-01-01").getTime();
-    daysActive = String(Math.max(1, Math.floor((Date.now() - earliestDate) / 86400000)));
-  }
+  const profileComplete = completion.applicable && !completion.loading && completion.pct === 100;
+  // Once the profile is complete, the same page is for editing it.
+  const menuItems = (isPractitioner ? PRACTITIONER_MENU : isAssistant ? ASSISTANT_MENU : PATIENT_MENU).map((item) =>
+    item.href === "/profile/create-profile" && profileComplete
+      ? { ...item, icon: "✏️", label: "Edit Profile Details", desc: isPractitioner ? "Update your specialty, fee, and qualifications" : "Update your profile details" }
+      : item,
+  );
 
   const stats = isPractitioner
     ? [
@@ -228,9 +229,9 @@ export default function ProfilePage() {
         { label: "Status", value: "Approved" },
       ]
     : [
-        { label: "Consultations", value: patientRecords ? String(patientRecords.filter(r => r.type === "consultation").length) : "0" },
-        { label: "Prescriptions", value: patientPrescriptions ? String(patientPrescriptions.length) : "0" },
-        { label: "Days Active", value: daysActive },
+        // Account owner + family members combined.
+        { label: "Consultations", value: String(patientStats?.consultations ?? 0) },
+        { label: "Prescriptions", value: String(patientStats?.prescriptions ?? 0) },
       ];
 
   const initials = user?.name
@@ -344,21 +345,23 @@ export default function ProfilePage() {
           </div>
           <div className="flex-1 min-w-0">
             <h1 className="font-display text-xl font-semibold text-white">{user?.name ?? "Guest"}</h1>
-            <p className="text-white/70 text-xs mt-0.5">+91 {user?.phone ?? "—"}</p>
+            <p className="text-white/70 text-xs mt-0.5">{formatPhone(user?.phone)}</p>
             {user?.email && <p className="text-white/60 text-xs mt-0.5">{user.email}</p>}
             {avatarError && <p className="text-red-200 text-[10px] mt-1">{avatarError}</p>}
             <div className="mt-2 flex items-center gap-2 flex-wrap">
               {isPractitioner ? (
-                <span className="text-[10px] bg-white/15 border border-white/20 text-white px-2 py-0.5 rounded-full">
-                  HPR Registered ✓
-                </span>
+                practitionerProfile?.hprId ? (
+                  <span className="text-[10px] bg-white/15 border border-white/20 text-white px-2 py-0.5 rounded-full">
+                    HPR Registered ✓
+                  </span>
+                ) : null
               ) : isAssistant ? (
                 <span className="text-[10px] bg-white/15 border border-white/20 text-white px-2 py-0.5 rounded-full">
                   {assistantProfile?.linkedDoctorName ? `Assists ${assistantProfile.linkedDoctorName}` : "Assistant"}
                 </span>
               ) : user?.abhaLinked ? (
                 <ABHABadge
-                  abhaId={`${user.phone?.slice(-4) ?? ""}@abha`}
+                  abhaId={user.abhaAddress}
                   linked
                   className="!bg-white/15 !border-white/20 !text-white text-[10px]"
                 />
@@ -524,7 +527,7 @@ export default function ProfilePage() {
                         type="text"
                         value={clinicName}
                         onChange={(e) => setClinicName(e.target.value)}
-                        placeholder="e.g. MeyVeda Wellness Center"
+                        placeholder={`e.g. ${SITE_NAME} Wellness Center`}
                         className="w-full text-sm border border-border rounded-xl px-3 py-2.5 focus:outline-none focus:border-herb-green/50 focus:ring-2 focus:ring-herb-green/10 transition-all placeholder:text-muted-foreground"
                       />
                     </div>
@@ -589,10 +592,10 @@ export default function ProfilePage() {
                     <dd className="text-sm font-semibold text-foreground text-left">{user.bloodGroup}</dd>
                   </div>
                 )}
-                {isPractitioner && practitionerProfile?.experience != null && (
+                {isPractitioner && (practitionerProfile?.experience ?? 0) > 0 && (
                   <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
                     <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Experience</dt>
-                    <dd className="text-sm font-semibold text-foreground text-left">{practitionerProfile.experience} yrs</dd>
+                    <dd className="text-sm font-semibold text-foreground text-left">{practitionerProfile?.experience} yrs</dd>
                   </div>
                 )}
                 {isPractitioner && practitionerProfile?.clinicName && (
@@ -615,6 +618,36 @@ export default function ProfilePage() {
                     </dd>
                   </div>
                 )}
+                {isPractitioner && (practitionerProfile?.specializations?.length ?? 0) > 0 && (
+                  <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
+                    <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Specialty</dt>
+                    <dd className="text-sm font-semibold text-foreground text-left">{practitionerProfile!.specializations!.join(", ")}</dd>
+                  </div>
+                )}
+                {isPractitioner && (practitionerProfile?.qualifications?.length ?? 0) > 0 && (
+                  <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
+                    <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Qualifications</dt>
+                    <dd className="text-sm font-semibold text-foreground text-left">{practitionerProfile!.qualifications!.join(", ")}</dd>
+                  </div>
+                )}
+                {isPractitioner && (practitionerProfile?.languages?.length ?? 0) > 0 && (
+                  <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
+                    <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Languages</dt>
+                    <dd className="text-sm font-semibold text-foreground text-left">{practitionerProfile!.languages!.join(", ")}</dd>
+                  </div>
+                )}
+                {isPractitioner && (practitionerProfile?.feeRupees ?? 0) > 0 && (
+                  <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
+                    <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Consultation Fee</dt>
+                    <dd className="text-sm font-semibold text-foreground text-left">₹{practitionerProfile!.feeRupees}</dd>
+                  </div>
+                )}
+                {!isPractitioner && !isAssistant && profile?.address && (
+                  <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
+                    <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Address</dt>
+                    <dd className="text-sm font-semibold text-foreground text-left">{profile.address}</dd>
+                  </div>
+                )}
                 {user?.email && (
                   <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
                     <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Email</dt>
@@ -623,7 +656,7 @@ export default function ProfilePage() {
                 )}
                 <div className="flex items-center gap-4 py-3.5 first:pt-0 last:pb-0">
                   <dt className="text-sm text-muted-foreground w-36 flex-shrink-0">Phone</dt>
-                  <dd className="text-sm font-semibold text-foreground text-left">{user?.phone}</dd>
+                  <dd className="text-sm font-semibold text-foreground text-left">{formatPhone(user?.phone)}</dd>
                 </div>
               </dl>
             </div>
@@ -659,7 +692,7 @@ export default function ProfilePage() {
           </div>
 
           <p className="text-center text-[10px] text-muted-foreground">
-            MeyVeda v1.0.0 · ABDM Compliant · Privacy First
+            {SITE_NAME} v1.0.0 · ABDM Compliant · Privacy First
           </p>
         </div>
       </div>
@@ -675,9 +708,9 @@ export default function ProfilePage() {
                 <line x1="21" y1="12" x2="9" y2="12" />
               </svg>
             </div>
-            <h3 className="font-display font-semibold text-foreground text-center">Sign out of MeyVeda?</h3>
+            <h3 className="font-display font-semibold text-foreground text-center">Sign out of {SITE_NAME}?</h3>
             <p className="text-sm text-muted-foreground text-center mt-2">
-              You&apos;ll need your phone number to sign back in. Your health data is safely stored.
+              You&apos;ll need a one-time code sent to your email or phone to sign back in. Your data is safely stored.
             </p>
             <div className="flex gap-3 mt-5">
               <button

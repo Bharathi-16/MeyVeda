@@ -6,6 +6,8 @@ import { ShieldCheck, UserCheck, Mail, Phone } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { apiClient } from "@/shared/api/api-client";
 import { useQuery } from "@/hooks/useQuery";
+import { Modal } from "@/components/availability/AvailabilityDialogs";
+import { formatPhone } from "@/lib/utils/format";
 
 type AssistantStatus = "pending" | "approved" | "rejected" | "suspended";
 
@@ -47,6 +49,7 @@ export default function ProAssistantsPage() {
   const [reactivatingId, setReactivatingId] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState<Assistant | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
+  const [confirmAction, setConfirmAction] = useState<{ assistant: Assistant; action: "approve" | "suspend" | "reactivate" } | null>(null);
 
   if (loading) {
     return (
@@ -59,9 +62,6 @@ export default function ProAssistantsPage() {
   const pendingCount = (assistants ?? []).filter((a) => a.status === "pending").length;
 
   async function handleApprove(assistant: Assistant) {
-    if (!confirm(`Approve ${assistant.fullName} as your assistant? They'll get full access to your practitioner dashboard.`)) {
-      return;
-    }
     setApprovingId(assistant.id);
     try {
       await updateAssistantStatus(assistant.id, "approved");
@@ -75,13 +75,6 @@ export default function ProAssistantsPage() {
   }
 
   async function handleSuspend(assistant: Assistant) {
-    if (
-      !confirm(
-        `Suspend ${assistant.fullName}? They will immediately lose access to your practitioner dashboard. You can reactivate them later if they rejoin.`
-      )
-    ) {
-      return;
-    }
     setSuspendingId(assistant.id);
     try {
       await updateAssistantStatus(assistant.id, "suspended");
@@ -95,9 +88,6 @@ export default function ProAssistantsPage() {
   }
 
   async function handleReactivate(assistant: Assistant) {
-    if (!confirm(`Restore ${assistant.fullName}'s access to your practitioner dashboard?`)) {
-      return;
-    }
     setReactivatingId(assistant.id);
     try {
       await updateAssistantStatus(assistant.id, "approved");
@@ -139,23 +129,23 @@ export default function ProAssistantsPage() {
 
       <div className="bg-white rounded-2xl border border-border divide-y divide-border overflow-hidden">
         {(assistants ?? []).map((a) => (
-          <div key={a.id} className="flex items-center gap-4 px-5 py-4">
+          <div key={a.id} className="flex flex-wrap items-center gap-x-4 gap-y-3 px-5 py-4">
             <div className="w-10 h-10 rounded-xl bg-copper/10 flex items-center justify-center flex-shrink-0">
               <span className="text-copper text-sm font-bold">
                 {a.fullName?.split(" ").slice(-1)[0]?.[0] ?? "A"}
               </span>
             </div>
-            <div className="flex-1 min-w-0">
+            <div className="flex-1 min-w-[180px]">
               <p className="font-medium text-foreground">{a.fullName}</p>
-              <div className="flex items-center gap-3 mt-0.5 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
                 {a.email && (
                   <span className="flex items-center gap-1">
-                    <Mail size={11} /> {a.email}
+                    <Mail size={11} /> <span className="break-all">{a.email}</span>
                   </span>
                 )}
                 {a.phone && (
                   <span className="flex items-center gap-1">
-                    <Phone size={11} /> {a.phone}
+                    <Phone size={11} /> {formatPhone(a.phone)}
                   </span>
                 )}
               </div>
@@ -170,7 +160,7 @@ export default function ProAssistantsPage() {
               <div className="flex items-center gap-2 flex-shrink-0">
                 <button
                   disabled={approvingId === a.id}
-                  onClick={() => handleApprove(a)}
+                  onClick={() => setConfirmAction({ assistant: a, action: "approve" })}
                   className="bg-herb-green text-white text-xs font-semibold px-3 py-1.5 rounded-xl hover:bg-herb-green/90 transition-all disabled:opacity-60"
                 >
                   {approvingId === a.id ? "Approving…" : "Approve"}
@@ -187,7 +177,7 @@ export default function ProAssistantsPage() {
               <div className="flex items-center gap-2 flex-shrink-0">
                 <button
                   disabled={suspendingId === a.id}
-                  onClick={() => handleSuspend(a)}
+                  onClick={() => setConfirmAction({ assistant: a, action: "suspend" })}
                   className="border border-amber-200 text-amber-700 text-xs font-semibold px-3 py-1.5 rounded-xl hover:bg-amber-50 transition-all disabled:opacity-60"
                 >
                   {suspendingId === a.id ? "Suspending…" : "Suspend"}
@@ -198,7 +188,7 @@ export default function ProAssistantsPage() {
               <div className="flex items-center gap-2 flex-shrink-0">
                 <button
                   disabled={reactivatingId === a.id}
-                  onClick={() => handleReactivate(a)}
+                  onClick={() => setConfirmAction({ assistant: a, action: "reactivate" })}
                   className="bg-herb-green text-white text-xs font-semibold px-3 py-1.5 rounded-xl hover:bg-herb-green/90 transition-all disabled:opacity-60"
                 >
                   {reactivatingId === a.id ? "Reactivating…" : "Reactivate"}
@@ -217,6 +207,53 @@ export default function ProAssistantsPage() {
           </div>
         )}
       </div>
+
+
+      <Modal open={!!confirmAction} onClose={() => setConfirmAction(null)}>
+        {confirmAction && (
+          <div className="space-y-4">
+            <h2 className="font-semibold text-foreground pr-6">
+              {confirmAction.action === "approve"
+                ? `Approve ${confirmAction.assistant.fullName}?`
+                : confirmAction.action === "suspend"
+                ? `Suspend ${confirmAction.assistant.fullName}?`
+                : `Reactivate ${confirmAction.assistant.fullName}?`}
+            </h2>
+            <p className="text-sm text-muted-foreground">
+              {confirmAction.action === "approve"
+                ? "They'll get full access to your practitioner dashboard."
+                : confirmAction.action === "suspend"
+                ? "They will immediately lose access to your practitioner dashboard. You can reactivate them later."
+                : "Their access to your practitioner dashboard will be restored."}
+            </p>
+            <div className="flex gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmAction(null)}
+                className="flex-1 py-2.5 border border-border rounded-xl text-sm font-medium text-muted-foreground hover:bg-muted transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { assistant, action } = confirmAction;
+                  setConfirmAction(null);
+                  if (action === "approve") handleApprove(assistant);
+                  else if (action === "suspend") handleSuspend(assistant);
+                  else handleReactivate(assistant);
+                }}
+                className={cn(
+                  "flex-1 py-2.5 rounded-xl text-sm font-semibold text-white transition-all",
+                  confirmAction.action === "suspend" ? "bg-amber-600 hover:bg-amber-700" : "bg-herb-green hover:bg-herb-green/90",
+                )}
+              >
+                {confirmAction.action === "approve" ? "Approve" : confirmAction.action === "suspend" ? "Suspend" : "Reactivate"}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {rejecting && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40">

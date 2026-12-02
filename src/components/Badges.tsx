@@ -7,6 +7,8 @@ interface HPRBadgeProps {
 }
 
 export function HPRBadge({ hprId, className, showId = false }: HPRBadgeProps) {
+  // HPR is the national registry; never claim it for a doctor without an HPR ID.
+  if (!hprId?.trim()) return null;
   return (
     <div
       className={cn(

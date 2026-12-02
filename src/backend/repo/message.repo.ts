@@ -1,4 +1,5 @@
 import { createClient } from "@/shared/db/supabase.server";
+import { isUnsent, MessageVisibilityRepository } from "./message-visibility.repo";
 
 export type MessageRow = {
   id: string;
@@ -8,7 +9,25 @@ export type MessageRow = {
   content: string;
   sentAt: string;
   isRead: boolean;
+  attachment?: { name: string; type: string; size: number; url: string } | null;
+  replyTo?: { direction: string; content: string } | null;
 };
+
+export const CHAT_ATTACHMENT_BUCKET = "chat-attachments";
+
+async function signAttachmentPaths(supabase: any, paths: string[]): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (paths.length === 0) return result;
+  const { data, error } = await supabase.storage.from(CHAT_ATTACHMENT_BUCKET).createSignedUrls(paths, 3600);
+  if (error) {
+    console.error("[MessageRepository] Error signing attachment URLs:", error.message);
+    return result;
+  }
+  for (const item of data ?? []) {
+    if (item?.path && item?.signedUrl) result.set(item.path, item.signedUrl);
+  }
+  return result;
+}
 
 export class MessageRepository {
   static async getPatientIdFromUserId(userId: string): Promise<string | null> {
@@ -56,12 +75,69 @@ export class MessageRepository {
     return data;
   }
 
-  static async getMessagesForConsultation(consultationId: string): Promise<MessageRow[]> {
+  /**
+   * The account that reads a patient's messages: the patient themself, or —
+   * for a family member (no login) — their account owner. Returns patients.id.
+   */
+  static async getInboxOwnerPatientId(patientId: string): Promise<string> {
+    const supabase = await createClient();
+    const { data } = await supabase
+      .from("family_members")
+      .select("owner_patient_id")
+      .eq("patient_id", patientId)
+      .limit(1)
+      .maybeSingle();
+    return data?.owner_patient_id ?? patientId;
+  }
+
+  /** Whether patientId is the owner themself or one of their active family members. */
+  static async isOwnOrFamilyPatient(ownerPatientId: string, patientId: string): Promise<boolean> {
+    if (ownerPatientId === patientId) return true;
+    const supabase = await createClient();
+    const { data } = await supabase
+      .from("family_members")
+      .select("id")
+      .eq("owner_patient_id", ownerPatientId)
+      .eq("patient_id", patientId)
+      .eq("is_active", true)
+      .limit(1)
+      .maybeSingle();
+    return Boolean(data);
+  }
+
+  static async getRelatedConsultationIds(consultationId: string): Promise<string[]> {
+    const participants = await this.getConsultationParticipants(consultationId);
+    if (!participants) return [consultationId];
+    return this.getRelatedConsultationIdsFor(participants, consultationId);
+  }
+
+  /** Same as getRelatedConsultationIds when the participants are already known. */
+  static async getRelatedConsultationIdsFor(
+    participants: { patient_id: string; practitioner_id: string },
+    consultationId: string
+  ): Promise<string[]> {
     const supabase = await createClient();
     const { data, error } = await supabase
+      .from("consultations")
+      .select("id")
+      .eq("patient_id", participants.patient_id)
+      .eq("practitioner_id", participants.practitioner_id);
+    if (error || !data?.length) return [consultationId];
+    return data.map((r: any) => r.id);
+  }
+
+  static async getMessagesForConsultation(
+    consultationId: string,
+    relatedIds?: string[],
+    hiddenIds: Set<string> = new Set(),
+  ): Promise<MessageRow[]> {
+    const supabase = await createClient();
+    const consultationIds = relatedIds ?? (await this.getRelatedConsultationIds(consultationId));
+    // "*" so this keeps working before the unsend migration adds `unsent_at`.
+    const { data: allRows, error } = await supabase
       .from("bounded_messages")
-      .select("id, consultation_id, direction, content, sent_at, read_at, sender:users ( id )")
-      .eq("consultation_id", consultationId)
+      .select("*")
+      .in("consultation_id", consultationIds)
       .order("sent_at", { ascending: true });
 
     if (error) {
@@ -69,15 +145,113 @@ export class MessageRepository {
       throw new Error("Failed to fetch messages from database");
     }
 
-    return (data ?? []).map((row: any) => ({
-      id: row.id,
-      consultationId: row.consultation_id,
-      senderName: row.direction === "patient_to_doctor" ? "You" : "Doctor",
-      direction: row.direction,
-      content: row.content ?? "",
-      sentAt: row.sent_at ? new Date(row.sent_at).toLocaleString("en-IN") : "",
-      isRead: !!row.read_at,
-    }));
+    const byId = new Map<string, any>((allRows ?? []).map((r: any) => [r.id, r]));
+    // Unsent messages are gone for everyone; "Delete for me" hides one for this viewer.
+    const data = (allRows ?? []).filter((r: any) => !isUnsent(r) && !hiddenIds.has(r.id));
+
+    // One storage call signs every attachment in the thread.
+    const signedUrlByPath = await signAttachmentPaths(
+      supabase,
+      (data ?? []).map((r: any) => r.attachment_path).filter(Boolean)
+    );
+
+    return (data ?? []).map((row: any) => {
+        let attachment: MessageRow["attachment"] = null;
+        if (row.attachment_path) {
+          attachment = {
+            name: row.attachment_name ?? "Attachment",
+            type: row.attachment_type ?? "",
+            size: row.attachment_size ?? 0,
+            url: signedUrlByPath.get(row.attachment_path) ?? "",
+          };
+        }
+        return {
+          id: row.id,
+          consultationId: row.consultation_id,
+          senderName: row.direction === "patient_to_doctor" ? "You" : "Doctor",
+          direction: row.direction,
+          content: row.content ?? "",
+          sentAt: row.sent_at ? new Date(row.sent_at).toLocaleString("en-IN") : "",
+          isRead: !!row.read_at,
+          attachment,
+          replyTo: row.reply_to_id
+            ? (() => {
+                const target = byId.get(row.reply_to_id);
+                return {
+                  direction: target?.direction ?? "",
+                  content: !target || isUnsent(target)
+                    ? "Message unsent"
+                    : target.content || (target.attachment_path ? "📎 Attachment" : ""),
+                };
+              })()
+            : null,
+        };
+      });
+  }
+
+  /** One message with everything needed to check and apply a message action. */
+  static async getMessageForAction(messageId: string): Promise<{
+    id: string;
+    consultation_id: string;
+    direction: string;
+    sent_at: string;
+    attachment_path: string | null;
+    unsent_at?: string | null;
+  } | null> {
+    const { data, error } = await createClient().from("bounded_messages").select("*").eq("id", messageId).maybeSingle();
+    if (error) {
+      console.error("[MessageRepository] Error loading message:", error.message);
+      return null;
+    }
+    return data;
+  }
+
+  static async unsend(message: { id: string; attachment_path?: string | null }): Promise<void> {
+    await MessageVisibilityRepository.unsend("bounded_messages", CHAT_ATTACHMENT_BUCKET, message);
+  }
+
+  /**
+   * "Mark as unread": this message and every later one from the same sender
+   * in the thread go back to unread, so the conversation shows as unread again.
+   */
+  static async markUnreadFrom(
+    message: { direction: string; sent_at: string },
+    consultationIds: string[],
+  ): Promise<void> {
+    const { error } = await createClient()
+      .from("bounded_messages")
+      .update({ read_at: null })
+      .in("consultation_id", consultationIds)
+      .eq("direction", message.direction)
+      .gte("sent_at", message.sent_at);
+    if (error) {
+      console.error("[MessageRepository] Error marking messages unread:", error.message);
+      throw new Error("Couldn't mark the conversation as unread. Please try again.");
+    }
+  }
+
+  static async markRead(
+    consultationId: string,
+    readerRole: "patient" | "practitioner",
+    relatedIds?: string[]
+  ): Promise<number> {
+    const supabase = await createClient();
+    const consultationIds = relatedIds ?? (await this.getRelatedConsultationIds(consultationId));
+    const directionToMark = readerRole === "patient" ? "doctor_to_patient" : "patient_to_doctor";
+
+    const { data, error } = await supabase
+      .from("bounded_messages")
+      .update({ read_at: new Date().toISOString() })
+      .in("consultation_id", consultationIds)
+      .eq("direction", directionToMark)
+      .is("read_at", null)
+      .select("id");
+
+    if (error) {
+      console.error("[MessageRepository] Error marking messages read:", error.message);
+      return 0;
+    }
+    return data?.length ?? 0;
   }
 
   static async sendMessage(params: {
@@ -85,6 +259,8 @@ export class MessageRepository {
     senderUserId: string;
     direction: "doctor_to_patient" | "patient_to_doctor";
     content: string;
+    attachment?: { path: string; name: string; type: string; size: number };
+    replyToId?: string | null;
   }): Promise<void> {
     const supabase = await createClient();
     const { error } = await supabase.from("bounded_messages").insert({
@@ -92,11 +268,33 @@ export class MessageRepository {
       sender_user_id: params.senderUserId,
       direction: params.direction,
       content: params.content,
+      reply_to_id: params.replyToId || null,
+      ...(params.attachment
+        ? {
+            attachment_path: params.attachment.path,
+            attachment_name: params.attachment.name,
+            attachment_type: params.attachment.type,
+            attachment_size: params.attachment.size,
+          }
+        : {}),
     });
 
     if (error) {
       console.error("[MessageRepository] Error sending message:", error.message);
       throw new Error("Failed to send message");
     }
+  }
+
+  static async createAttachmentUploadTarget(path: string): Promise<{ path: string; token: string }> {
+    const supabase = await createClient();
+    const { data, error } = await supabase.storage
+      .from(CHAT_ATTACHMENT_BUCKET)
+      .createSignedUploadUrl(path);
+
+    if (error || !data) {
+      console.error("[MessageRepository] Error creating upload URL:", error?.message);
+      throw new Error("Failed to prepare attachment upload");
+    }
+    return { path: data.path, token: data.token };
   }
 }

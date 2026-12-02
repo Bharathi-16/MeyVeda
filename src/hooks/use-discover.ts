@@ -51,6 +51,26 @@ export function usePractitioners(filters?: {
   );
 }
 
+/**
+ * The id to load the practice the signed-in user works in: their own user id,
+ * or for an approved assistant, the practitioner id of the doctor they assist.
+ * Read fresh from /api/auth/me because the cached auth user can predate approval.
+ */
+export function useActingPractitionerKey(
+  user: { id?: string; role?: string } | null | undefined,
+): string | undefined {
+  const isAssistant = user?.role === "assistant";
+  const { data: linkedPractitionerId } = useQuery<string | undefined>(
+    async () => {
+      if (!isAssistant || !user?.id) return undefined;
+      const res = await apiClient<{ data: { user?: { practitionerId?: string } } }>("/api/auth/me");
+      return res.data?.user?.practitionerId;
+    },
+    [isAssistant, user?.id]
+  );
+  return isAssistant ? linkedPractitionerId ?? undefined : user?.id;
+}
+
 export function usePractitioner(id: string | undefined) {
   return useQuery<Practitioner | null>(
     async () => {

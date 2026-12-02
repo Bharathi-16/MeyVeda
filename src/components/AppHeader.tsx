@@ -1,10 +1,15 @@
 "use client";
 
 import Link from "next/link";
+import { SITE_NAME_PARTS } from "@/shared/config/site";
+import { useEffect } from "react";
 import { useAuth } from "@/contexts/auth-context";
 import { useProfileCompletion } from "@/hooks/use-profile-completion";
+import { useNotifications, NOTIFICATIONS_CHANGED_EVENT } from "@/hooks/use-notification";
 import { Bell, Menu } from "lucide-react";
 import { usePathname } from "next/navigation";
+
+const NOTIFICATIONS_POLL_MS = 15000;
 
 interface AppHeaderProps {
   onMenuClick: () => void;
@@ -59,6 +64,27 @@ export function AppHeader({ onMenuClick }: AppHeaderProps) {
   const pathname = usePathname();
   const isProRoute = pathname?.startsWith("/pro");
   const completion = useProfileCompletion();
+  const { data: notifications, refetch: refetchNotifications } = useNotifications(user?.id);
+  const unreadNotifCount = notifications?.filter((n) => !n.isRead).length ?? 0;
+
+  // Poll for new notifications, and re-check right away whenever navigation
+  // happens (e.g. the user just left /notifications after reading them).
+  useEffect(() => {
+    if (!user?.id) return;
+    const interval = setInterval(refetchNotifications, NOTIFICATIONS_POLL_MS);
+    return () => clearInterval(interval);
+  }, [user?.id, refetchNotifications]);
+
+  useEffect(() => {
+    if (user?.id) refetchNotifications();
+  }, [pathname, user?.id, refetchNotifications]);
+
+  // Mark-as-read on the notifications page updates the dot right away.
+  useEffect(() => {
+    if (!user?.id) return;
+    window.addEventListener(NOTIFICATIONS_CHANGED_EVENT, refetchNotifications);
+    return () => window.removeEventListener(NOTIFICATIONS_CHANGED_EVENT, refetchNotifications);
+  }, [user?.id, refetchNotifications]);
 
   const initials = user?.name
     ? user.name.split(" ").map((w) => w[0]).join("").slice(0, 2).toUpperCase()
@@ -78,8 +104,8 @@ export function AppHeader({ onMenuClick }: AppHeaderProps) {
 
         <Link href="/" className="flex-shrink-0">
           <span className="font-display text-lg font-bold tracking-tight">
-            <span className="text-herb-green">Mey</span>
-            <span className="text-copper">Veda</span>
+            <span className="text-herb-green">{SITE_NAME_PARTS[0]}</span>
+            <span className="text-copper">{SITE_NAME_PARTS[1]}</span>
           </span>
         </Link>
       </div>
@@ -107,11 +133,18 @@ export function AppHeader({ onMenuClick }: AppHeaderProps) {
         )}
 
         {/* Notifications */}
-        <Link href="/notifications">
-          <button className="relative p-2.5 rounded-xl hover:bg-neutral-100 text-neutral-600 transition-all active:scale-95">
-            <Bell size={18} />
-            <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-copper border border-white animate-pulse" />
-          </button>
+        <Link
+          href="/notifications"
+          aria-label={unreadNotifCount > 0 ? `Notifications, ${unreadNotifCount} unread` : "Notifications"}
+          className="relative p-2.5 rounded-xl hover:bg-neutral-100 text-neutral-600 transition-all active:scale-95"
+        >
+          <Bell size={18} />
+          {unreadNotifCount > 0 && (
+            <span className="absolute top-1.5 right-1.5 flex h-2.5 w-2.5">
+              <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-ping" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500 border-2 border-white" />
+            </span>
+          )}
         </Link>
 
         {/* Vertical divider */}

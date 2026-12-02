@@ -4,36 +4,81 @@ import { MessageRepository, type MessageRow } from "../repo/message.repo";
 import { AuthUser } from "@/shared/auth/auth.types";
 import { resolveActingPractitionerUserId } from "@/shared/auth/resolve-practitioner-context";
 import { ForbiddenError, AppError } from "@/shared/api/api-error";
+import { randomUUID } from "crypto";
+import { RealtimeTopics, broadcastSignalAfterResponse, type RealtimeEvent } from "../realtime/realtime-signal";
+import { MessageVisibilityRepository } from "../repo/message-visibility.repo";
 
-async function assertParticipant(authUser: AuthUser, consultationId: string): Promise<"patient" | "practitioner"> {
-  const consultation = await MessageRepository.getConsultationParticipants(consultationId);
+export type MessageAction = "unsend" | "deleteForMe" | "markUnread";
+
+const ALLOWED_ATTACHMENT_TYPES = ["image/png", "image/jpeg", "image/webp", "application/pdf"];
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+export type MessageAttachmentInput = { path: string; name: string; type: string; size: number };
+
+function validateAttachmentMeta(type: string, size: number) {
+  if (!ALLOWED_ATTACHMENT_TYPES.includes(type)) {
+    throw new AppError("Only PNG, JPEG, WebP images and PDF documents are allowed", 400);
+  }
+  if (!Number.isFinite(size) || size <= 0 || size > MAX_ATTACHMENT_BYTES) {
+    throw new AppError("Attachments must be 5 MB or smaller", 400);
+  }
+}
+
+type Participants = { patient_id: string; practitioner_id: string };
+
+/**
+ * Pings the conversation's participants after the response is sent — the
+ * sender never waits on the Realtime round-trip.
+ */
+function signalParticipants(
+  participants: Participants,
+  event: RealtimeEvent,
+  only?: "patient" | "practitioner"
+): void {
+  broadcastSignalAfterResponse(async () => {
+    const topics: string[] = [];
+    // A family member's messages land in their account owner's inbox.
+    if (only !== "practitioner") {
+      const inboxPatientId = await MessageRepository.getInboxOwnerPatientId(participants.patient_id);
+      topics.push(RealtimeTopics.patientInbox(inboxPatientId));
+    }
+    if (only !== "patient") topics.push(RealtimeTopics.practitionerInbox(participants.practitioner_id));
+    return topics;
+  }, event);
+}
+
+async function assertParticipant(
+  authUser: AuthUser,
+  consultationId: string
+): Promise<{ role: "patient" | "practitioner"; participants: Participants }> {
+  const isPatient = authUser.role === "patient";
+  const isPractitioner =
+    authUser.role === "doctor" ||
+    (authUser.role as string) === "practitioner" ||
+    authUser.role === "assistant";
+  if (!isPatient && !isPractitioner) {
+    throw new ForbiddenError("You are not authorized to access this conversation");
+  }
+
+  // The consultation and the caller's own id are independent lookups.
+  const [consultation, callerId] = await Promise.all([
+    MessageRepository.getConsultationParticipants(consultationId),
+    isPatient
+      ? MessageRepository.getPatientIdFromUserId(authUser.id)
+      : resolveActingPractitionerUserId(authUser).then((uid) => MessageRepository.getPractitionerIdFromUserId(uid)),
+  ]);
   if (!consultation) {
     throw new AppError("Consultation not found", 404);
   }
 
-  if (authUser.role === "patient") {
-    const patientId = await MessageRepository.getPatientIdFromUserId(authUser.id);
-    if (!patientId || consultation.patient_id !== patientId) {
-      throw new ForbiddenError("You are not authorized to access this conversation");
-    }
-    return "patient";
+  // An account owner reads and replies for their family members too.
+  const allowed = isPatient
+    ? !!callerId && (await MessageRepository.isOwnOrFamilyPatient(callerId, consultation.patient_id))
+    : !!callerId && consultation.practitioner_id === callerId;
+  if (!allowed) {
+    throw new ForbiddenError("You are not authorized to access this conversation");
   }
-
-  if (
-    authUser.role === "doctor" ||
-    (authUser.role as string) === "practitioner" ||
-    authUser.role === "assistant"
-  ) {
-    const practitionerId = await MessageRepository.getPractitionerIdFromUserId(
-      await resolveActingPractitionerUserId(authUser)
-    );
-    if (!practitionerId || consultation.practitioner_id !== practitionerId) {
-      throw new ForbiddenError("You are not authorized to access this conversation");
-    }
-    return "practitioner";
-  }
-
-  throw new ForbiddenError("You are not authorized to access this conversation");
+  return { role: isPatient ? "patient" : "practitioner", participants: consultation };
 }
 
 export class MessageService {
@@ -41,23 +86,96 @@ export class MessageService {
     if (!consultationId || consultationId.length !== 36) {
       return [];
     }
-    await assertParticipant(authUser, consultationId);
-    return MessageRepository.getMessagesForConsultation(consultationId);
+    const { role, participants } = await assertParticipant(authUser, consultationId);
+    // Every consultation between this patient and practitioner is one thread.
+    const consultationIds = await MessageRepository.getRelatedConsultationIdsFor(participants, consultationId);
+    const marked = await MessageRepository.markRead(consultationId, role, consultationIds);
+    if (marked > 0) {
+      // Let the sender's screen flip its read ticks. Only fires when something
+      // was actually marked, so two open screens can't ping-pong.
+      signalParticipants(participants, "read", role === "patient" ? "practitioner" : "patient");
+    }
+    const hidden = await MessageVisibilityRepository.hiddenIds(authUser.id, "bounded");
+    return MessageRepository.getMessagesForConsultation(consultationId, consultationIds, hidden);
   }
 
-  static async sendMessage(authUser: AuthUser, consultationId: string, content: string): Promise<void> {
-    if (!content?.trim()) {
+  /**
+   * The message menu:
+   *  - unsend      — your side's own message, removed for everyone
+   *  - deleteForMe — hidden only for you
+   *  - markUnread  — a message from the other side (and everything after it) becomes unread again
+   */
+  static async messageAction(authUser: AuthUser, messageId: string, action: MessageAction): Promise<void> {
+    if (!messageId || messageId.length !== 36) throw new AppError("Message not found", 404);
+    const message = await MessageRepository.getMessageForAction(messageId);
+    if (!message || message.unsent_at) throw new AppError("Message not found", 404);
+
+    const { role, participants } = await assertParticipant(authUser, message.consultation_id);
+    const mySide = role === "patient" ? "patient_to_doctor" : "doctor_to_patient";
+
+    if (action === "unsend") {
+      // Doctor and their assistant share one side, as do an account owner and their family.
+      if (message.direction !== mySide) throw new ForbiddenError("You can only unsend your own messages");
+      await MessageRepository.unsend(message);
+      signalParticipants(participants, "message");
+      return;
+    }
+    if (action === "deleteForMe") {
+      await MessageVisibilityRepository.hide(authUser.id, "bounded", message.id);
+      return;
+    }
+    if (action === "markUnread") {
+      if (message.direction === mySide) throw new AppError("Only messages you received can be marked as unread", 400);
+      const consultationIds = await MessageRepository.getRelatedConsultationIdsFor(participants, message.consultation_id);
+      await MessageRepository.markUnreadFrom(message, consultationIds);
+      return;
+    }
+    throw new AppError("Unknown action", 400);
+  }
+
+  static async createAttachmentUpload(
+    authUser: AuthUser,
+    consultationId: string,
+    fileName: string,
+    fileType: string,
+    fileSize: number
+  ): Promise<{ path: string; token: string }> {
+    await assertParticipant(authUser, consultationId);
+    validateAttachmentMeta(fileType, fileSize);
+
+    const safeName = (fileName || "file").replace(/[^a-zA-Z0-9._-]/g, "_").slice(-80);
+    return MessageRepository.createAttachmentUploadTarget(`${consultationId}/${randomUUID()}-${safeName}`);
+  }
+
+  static async sendMessage(
+    authUser: AuthUser,
+    consultationId: string,
+    content: string,
+    attachment?: MessageAttachmentInput,
+    replyToId?: string | null
+  ): Promise<void> {
+    if (!content?.trim() && !attachment) {
       throw new Error("Message content is required");
     }
 
-    const role = await assertParticipant(authUser, consultationId);
+    const { role, participants } = await assertParticipant(authUser, consultationId);
+
+    if (attachment) {
+      validateAttachmentMeta(attachment.type, attachment.size);
+      if (!attachment.path?.startsWith(`${consultationId}/`)) {
+        throw new ForbiddenError("Invalid attachment for this conversation");
+      }
+    }
     const direction = role === "patient" ? "patient_to_doctor" : "doctor_to_patient";
 
     await MessageRepository.sendMessage({
       consultationId,
       senderUserId: authUser.id,
       direction,
-      content: content.trim(),
+      content: content?.trim() ?? "",
+      attachment,
+      replyToId,
     });
+    signalParticipants(participants, "message");
   }
 }

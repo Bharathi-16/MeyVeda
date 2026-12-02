@@ -39,7 +39,8 @@ export default function AdminDashboardPage() {
     { label: "Active Practitioners", value: stats?.totalPractitioners ?? 0, delta: `${stats?.pendingVerifications ?? 0} pending verification`, icon: "🩺", color: "text-copper" },
     { label: "Hospitals / Clinics", value: clinics?.length ?? 0, delta: "Partner centers", icon: "🏥", color: "text-herb-green" },
     { label: "Monthly Revenue", value: `₹${Math.round((stats?.revenue ?? 0) / 100)}`, delta: "Live DB summary", icon: "💰", color: "text-ayur-gold" },
-    { label: "Total Orders", value: stats?.totalOrders ?? 0, delta: "All time orders", icon: "📦", color: "text-copper" },
+    // Orders is hidden for now (also removed from the sidebar).
+    // { label: "Total Orders", value: stats?.totalOrders ?? 0, delta: "All time orders", icon: "📦", color: "text-copper" },
     { label: "Medicines Listed", value: medicines?.length ?? 0, delta: "Drug catalog", icon: "💊", color: "text-herb-green" },
   ];
 
@@ -47,11 +48,11 @@ export default function AdminDashboardPage() {
     <div className="px-4 sm:px-6 lg:px-8 py-6 max-w-7xl mx-auto">
       <div className="mb-6">
         <h1 className="font-display text-2xl font-bold text-foreground">Dashboard</h1>
-        <p className="text-sm text-muted-foreground mt-0.5">Platform overview · June 2026</p>
+        <p className="text-sm text-muted-foreground mt-0.5">Platform overview · {new Date().toLocaleDateString("en-IN", { month: "long", year: "numeric" })}</p>
       </div>
 
       {/* Stats grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-8">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 mb-8">
         {statsList.map((s) => (
           <div key={s.label} className="bg-white rounded-2xl border border-border p-4">
             <div className="text-xl mb-2">{s.icon}</div>
@@ -63,12 +64,12 @@ export default function AdminDashboardPage() {
       </div>
 
       {/* Quick actions */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-8">
         {[
           { label: "Add Practitioner", href: "/admin/practitioners", icon: "➕ 🩺" },
           { label: "Add Hospital", href: "/admin/hospitals", icon: "➕ 🏥" },
           { label: "Add Medicine", href: "/admin/medicines", icon: "➕ 💊" },
-          { label: "View All Orders", href: "/admin/orders", icon: "📦" },
+          // { label: "View All Orders", href: "/admin/orders", icon: "📦" }, // Orders hidden for now
         ].map((a) => (
           <Link key={a.label} href={a.href}>
             <div className="bg-white rounded-xl border border-border p-4 hover:border-herb-green/40 hover:shadow-sm transition-all cursor-pointer text-center">

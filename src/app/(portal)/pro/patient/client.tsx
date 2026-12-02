@@ -9,11 +9,23 @@ import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { useQuery } from "@/hooks/useQuery";
 import { apiClient } from "@/shared/api/api-client";
+import { toast } from "react-hot-toast";
 import { useAuth } from "@/contexts/auth-context";
 import { getNavContext, setNavContext } from "@/lib/nav-context-client";
 import { createClient } from "@/lib/supabase/client";
 import { usePractitioner } from "@/hooks/use-discover";
 import { usePractitionerSlots, usePractitionerAvailableDates } from "@/hooks/use-availability";
+import { isUpcomingFollowUp, ownFollowUp, type VisitWithFollowUp } from "@/shared/appointments/follow-up";
+import { sanitizeRichText } from "@/lib/sanitize-html";
+
+const DEFAULT_FOLLOW_UP_NOTES =
+  "<ul><li>Continue medicines regularly.</li><li>Take with warm water.</li><li>Follow prescribed diet.</li><li>Return after 15 days.</li></ul>";
+
+/** Today's date (YYYY-MM-DD) on this device. */
+function localToday(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 function useMyPractitionerId(userId: string | undefined) {
   return useQuery<string | undefined>(
@@ -58,6 +70,14 @@ function useNewDoctorAvailableDates(doctorId: string | undefined) {
 }
 
 /** Parses "HH:MM" (24h) or "h:mm AM/PM" into minutes since midnight, or -1 if unparseable. */
+/** BMI = weight (kg) / height (m)², one decimal. Blank unless both are positive numbers. */
+function computeBmi(weightKg: unknown, heightCm: unknown): string {
+  const w = Number(weightKg);
+  const h = Number(heightCm);
+  if (!weightKg || !heightCm || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return "";
+  return (w / Math.pow(h / 100, 2)).toFixed(1);
+}
+
 function timeStringToMinutes(t: string | undefined | null): number {
   if (!t) return -1;
   const ampmMatch = t.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
@@ -93,7 +113,7 @@ async function saveCompleteConsultation(payload: Record<string, unknown>): Promi
 import {
   User, Activity, Syringe, Heart, Fingerprint, Calendar, Phone,
   MapPin, Stethoscope, Droplets, Thermometer, Weight, Flame,
-  FileText, ArrowUpCircle, Plus, Trash2, FileUp, Save, History, Clock,
+  FileText, ArrowUpCircle, Plus, Trash2, FileUp, Save, History, Clock, Video, Building2,
   ChevronRight, Banknote, Wallet
 } from "lucide-react";
 
@@ -252,6 +272,51 @@ const SectionCard = ({ title, icon: Icon, children }: { title: string, icon: any
 
 type PatientNavContext = { patientId: string; appointmentId?: string };
 
+type ConsultationDraft = {
+  savedAt: string;
+  height: number | "";
+  weight: number | "";
+  bloodGroup: string;
+  address: string;
+  visitReason: string;
+  chiefComplaints: string[];
+  presentIllness: string;
+  previousHistory: string;
+  previousCalls: string;
+  vitals: { bpSys: string; bpDia: string; pulse: string; temp: string; spo2: string; weight: string; bmi: string };
+  medicines: { id: number; name: string; form: string; dose: string; frequency: string; timing: string; duration: string; instructions: string }[];
+  noPrescription: boolean;
+  prescriptionNotes: string;
+  followUpInstructions: string;
+  paymentMethod: "cash" | "online";
+  upcomingCallDate: string;
+  upcomingCallTime: string;
+  upcomingCallSlotId: string;
+  upcomingCallMode: "video" | "clinic" | "";
+  followUpAppointmentId: string;
+};
+
+const LEGACY_PLACEHOLDER_ADDRESS = "Bangalore, India";
+
+function readConsultationDraft(key: string): ConsultationDraft | null {
+  if (!key) return null;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as ConsultationDraft) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearConsultationDraft(key: string) {
+  if (!key) return;
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Storage unavailable: nothing to clear.
+  }
+}
+
 export default function PatientIntakeClient() {
   const router = useRouter();
   const { user } = useAuth();
@@ -276,6 +341,9 @@ export default function PatientIntakeClient() {
 
   const id = navContext?.patientId ?? "";
   const appointmentId = navContext?.appointmentId;
+  // Drafts are kept per practitioner, patient and appointment, in this browser only.
+  const draftOwner = user?.id || user?.phone || "";
+  const draftKey = draftOwner && id ? `yurcore:consultation-draft:${draftOwner}:${id}:${appointmentId ?? ""}` : "";
 
   const { data: intakeData, loading: isLoading, error } = usePatientIntakeDetails(id, appointmentId);
   const patient = intakeData?.patient;
@@ -315,6 +383,8 @@ export default function PatientIntakeClient() {
     { id: 1, name: "", form: "Tablet", dose: "", frequency: "Morning", timing: "After Food", duration: "", instructions: "" }
   ]);
   const [prescriptionNotes, setPrescriptionNotes] = useState("");
+  // Advice/notes-only consultation — completes without any medicines.
+  const [noPrescription, setNoPrescription] = useState(false);
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -342,6 +412,9 @@ export default function PatientIntakeClient() {
   const [followUpInstructions, setFollowUpInstructions] = useState("");
   const [upcomingCallDate, setUpcomingCallDate] = useState("");
   const [upcomingCallTime, setUpcomingCallTime] = useState("");
+  const [upcomingCallSlotId, setUpcomingCallSlotId] = useState("");
+  const [followUpAppointmentId, setFollowUpAppointmentId] = useState("");
+  const [isBookingFollowUp, setIsBookingFollowUp] = useState(false);
   const [isCallFixed, setIsCallFixed] = useState(false);
   const [isUpcomingVisible, setIsUpcomingVisible] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "online">("cash");
@@ -351,7 +424,8 @@ export default function PatientIntakeClient() {
   const [calendarYear, setCalendarYear] = useState(new Date().getFullYear());
   const [selectedCalendarDate, setSelectedCalendarDate] = useState("");
   const [showCalendarPanel, setShowCalendarPanel] = useState(false);
-  const [upcomingCallMode, setUpcomingCallMode] = useState<"video" | "clinic">("video");
+  // Chosen explicitly by the practitioner for each follow-up slot; "" until they pick one.
+  const [upcomingCallMode, setUpcomingCallMode] = useState<"video" | "clinic" | "">("");
 
   const { data: myPractitionerIdRaw } = useMyPractitionerId(user?.id);
   const myPractitionerId = myPractitionerIdRaw ?? undefined;
@@ -452,22 +526,19 @@ export default function PatientIntakeClient() {
   const [isSaved, setIsSaved] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Sync vitals.weight with header weight input
+  // Sync vitals.weight with header weight input; BMI follows weight and height
+  // (and clears when either is removed).
   useEffect(() => {
-    if (weight !== "") {
-      setVitals(v => {
-        const bmi = (weight && height) ? (Number(weight) / Math.pow(Number(height) / 100, 2)).toFixed(1) : "";
-        return { ...v, weight: String(weight), bmi };
-      });
-    }
+    setVitals(v => ({
+      ...v,
+      weight: weight !== "" ? String(weight) : v.weight,
+      bmi: computeBmi(weight !== "" ? weight : v.weight, height),
+    }));
   }, [weight, height]);
 
   // Sync vitals weight change back to header weight
   const handleVitalsWeightChange = (val: string) => {
-    setVitals(v => {
-      const bmi = (val && height) ? (Number(val) / Math.pow(Number(height) / 100, 2)).toFixed(1) : "";
-      return { ...v, weight: val, bmi };
-    });
+    setVitals(v => ({ ...v, weight: val, bmi: computeBmi(val, height) }));
     if (val !== "") {
       setWeight(Number(val));
     } else {
@@ -477,9 +548,11 @@ export default function PatientIntakeClient() {
 
   // Run once data is loaded to populate values from latest checked record
   const [hasInitialized, setHasInitialized] = useState(false);
+  /** Whether the follow-up has been filled from this doctor's own last visit (or a draft). */
+  const [followUpPrefilled, setFollowUpPrefilled] = useState(false);
 
   useEffect(() => {
-    if (intakeData && !hasInitialized) {
+    if (intakeData && !hasInitialized && draftKey) {
       const pat = intakeData.patient;
       const latestVisit = intakeData.visits?.[0] as any;
 
@@ -511,7 +584,7 @@ export default function PatientIntakeClient() {
           temp: v.temp || "",
           spo2: v.spo2 || "",
           weight: v.weight || pat?.weight || "",
-          bmi: (v.weight && v.height) ? (v.weight / Math.pow(v.height / 100, 2)).toFixed(1) : "",
+          bmi: computeBmi(v.weight || pat?.weight, v.height || pat?.height),
         });
 
         if (latestVisit.medications && latestVisit.medications.length > 0) {
@@ -527,30 +600,136 @@ export default function PatientIntakeClient() {
           })));
         }
 
-        const rawInstructions = latestVisit.followUpInstructions || "";
-        const match = rawInstructions.match(/\[Upcoming Session Fixed: (.*?) at (.*?)\]/);
+      }
 
-        if (match) {
-          setUpcomingCallDate(match[1]);
-          setUpcomingCallTime(match[2]);
+      // Follow-up starts empty. It is filled below only from THIS doctor's own
+      // earlier visit (see the follow-up effect), never from another doctor's.
+      setUpcomingCallDate("");
+      setUpcomingCallTime("");
+      setUpcomingCallSlotId("");
+      setUpcomingCallMode("");
+      setFollowUpAppointmentId("");
+      setIsUpcomingVisible(false);
+      setPrescriptionNotes("");
+      setFollowUpInstructions("");
+      if (editorRef.current) editorRef.current.innerHTML = DEFAULT_FOLLOW_UP_NOTES;
+      setFollowUpPrefilled(false);
+
+      // A saved draft wins over the last visit's values.
+      const draft = readConsultationDraft(draftKey);
+      if (draft) {
+        setHeight(draft.height);
+        setWeight(draft.weight);
+        setBloodGroup(draft.bloodGroup);
+        // Drafts saved before family members inherited their owner's address may hold
+        // the old hard-coded placeholder; the freshly loaded address wins over it.
+        if (draft.address !== LEGACY_PLACEHOLDER_ADDRESS) setAddress(draft.address);
+        setVisitReason(draft.visitReason);
+        setChiefComplaints(draft.chiefComplaints);
+        setPresentIllness(draft.presentIllness);
+        setPreviousHistory(draft.previousHistory);
+        setPreviousCalls(draft.previousCalls);
+        setVitals(draft.vitals);
+        setMedicines(draft.medicines);
+        setNoPrescription(draft.noPrescription);
+        setPrescriptionNotes(draft.prescriptionNotes);
+        if (editorRef.current) editorRef.current.innerHTML = sanitizeRichText(draft.prescriptionNotes);
+        setFollowUpInstructions(draft.followUpInstructions);
+        setPaymentMethod(draft.paymentMethod);
+        // A draft's follow-up slot is restored only if it hasn't already passed.
+        if (
+          draft.upcomingCallDate &&
+          draft.upcomingCallTime &&
+          (draft.followUpAppointmentId || isUpcomingFollowUp(draft.upcomingCallDate, localToday()))
+        ) {
+          setUpcomingCallDate(draft.upcomingCallDate);
+          setUpcomingCallTime(draft.upcomingCallTime);
+          setUpcomingCallSlotId(draft.upcomingCallSlotId);
+          setUpcomingCallMode(draft.upcomingCallMode);
+          setFollowUpAppointmentId(draft.followUpAppointmentId);
           setIsUpcomingVisible(true);
-          const cleanInstructions = rawInstructions.replace(/\[Upcoming Session Fixed: .*?\]/g, "").trim();
-          setPrescriptionNotes(cleanInstructions);
-          setFollowUpInstructions(cleanInstructions);
-          if (editorRef.current) {
-            editorRef.current.innerHTML = cleanInstructions;
-          }
-        } else {
-          setPrescriptionNotes(rawInstructions);
-          setFollowUpInstructions(rawInstructions);
-          if (editorRef.current) {
-            editorRef.current.innerHTML = rawInstructions || "<ul><li>Continue medicines regularly.</li><li>Take with warm water.</li><li>Follow prescribed diet.</li><li>Return after 15 days.</li></ul>";
-          }
         }
+        toast(`Draft from ${new Date(draft.savedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })} restored`);
+        // A restored draft keeps its own follow-up; don't overwrite it.
+        setFollowUpPrefilled(true);
       }
       setHasInitialized(true);
     }
-  }, [intakeData, hasInitialized]);
+  }, [intakeData, hasInitialized, draftKey]);
+
+  // Pre-fill the follow-up from this doctor's own latest visit with the patient
+  // (another doctor's follow-up, or one whose date has passed, is never used).
+  // Waits until the signed-in doctor's id is known; a restored draft wins.
+  useEffect(() => {
+    if (!hasInitialized || followUpPrefilled || !intakeData || !myPractitionerId) return;
+    setFollowUpPrefilled(true);
+    const own = ownFollowUp((intakeData.visits ?? []) as VisitWithFollowUp[], myPractitionerId, localToday());
+    if (!own) return;
+    setPrescriptionNotes(own.instructions);
+    setFollowUpInstructions(own.instructions);
+    if (editorRef.current) editorRef.current.innerHTML = sanitizeRichText(own.instructions) || DEFAULT_FOLLOW_UP_NOTES;
+    if (own.slot) {
+      setUpcomingCallDate(own.slot.date);
+      setUpcomingCallTime(own.slot.time);
+      setIsUpcomingVisible(true);
+    }
+  }, [hasInitialized, followUpPrefilled, intakeData, myPractitionerId]);
+
+  // Shown next to the Save Draft button.
+  const [draftStatus, setDraftStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [hasDraft, setHasDraft] = useState(false);
+  useEffect(() => {
+    if (hasInitialized) setHasDraft(Boolean(readConsultationDraft(draftKey)));
+  }, [hasInitialized, draftKey]);
+
+  // Drops the saved draft and reloads the form from the patient's current details.
+  const handleDiscardDraft = () => {
+    clearConsultationDraft(draftKey);
+    setHasDraft(false);
+    setDraftStatus({ ok: true, text: "Draft discarded" });
+    setHasInitialized(false);
+  };
+
+  // Cancel: leave without saving. The record stays exactly as it was last
+  // saved; this form's unsaved edits (and its draft) are dropped.
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const handleCancel = () => {
+    if (draftKey) clearConsultationDraft(draftKey);
+    setHasDraft(false);
+    setConfirmCancel(false);
+    if (window.history.length > 1) router.back();
+    else router.push("/pro/patients");
+  };
+
+  const handleSaveDraft = () => {
+    if (!draftKey) {
+      setDraftStatus({ ok: false, text: "Session still loading. Try again in a moment." });
+      return;
+    }
+    const draft: ConsultationDraft = {
+      savedAt: new Date().toISOString(),
+      height, weight, bloodGroup, address,
+      visitReason, chiefComplaints, presentIllness, previousHistory, previousCalls,
+      vitals, medicines, noPrescription,
+      prescriptionNotes: editorRef.current?.innerHTML ?? prescriptionNotes,
+      followUpInstructions, paymentMethod,
+      upcomingCallDate, upcomingCallTime, upcomingCallSlotId, upcomingCallMode, followUpAppointmentId,
+    };
+    try {
+      localStorage.setItem(draftKey, JSON.stringify(draft));
+    } catch {
+      setDraftStatus({ ok: false, text: "Could not save the draft in this browser." });
+      return;
+    }
+    const time = new Date().toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+    setHasDraft(true);
+    setDraftStatus({
+      ok: true,
+      text: uploadedFiles.length
+        ? `Draft saved at ${time}. Attach reports again before saving.`
+        : `Draft saved at ${time}`,
+    });
+  };
 
   const handleAddMedicine = () => {
     setMedicines([...medicines, { id: Date.now(), name: "", form: "Tablet", dose: "", frequency: "Morning", timing: "After Food", duration: "", instructions: "" }]);
@@ -569,6 +748,12 @@ export default function PatientIntakeClient() {
   };
 
   const handleSaveConsultation = async () => {
+    const hasMedicine = medicines.some((m) => m.name.trim());
+    if (!noPrescription && !hasMedicine) {
+      alert('Add at least one medicine, or tick "No prescription needed" to complete this consultation with notes only.');
+      return;
+    }
+
     setIsSaving(true);
     try {
       const reportUrls: string[] = [];
@@ -604,7 +789,8 @@ export default function PatientIntakeClient() {
         },
         bloodGroup,
         address,
-        medicines,
+        medicines: noPrescription ? [] : medicines,
+        noPrescription,
         prescriptionNotes,
         paymentMethod,
         followUpInstructions: upcomingCallDate && upcomingCallTime
@@ -612,7 +798,7 @@ export default function PatientIntakeClient() {
           : followUpInstructions,
         upcomingCallDate: upcomingCallDate || undefined,
         upcomingCallTime: upcomingCallTime || undefined,
-        upcomingCallMode: upcomingCallDate && upcomingCallTime ? upcomingCallMode : undefined,
+        upcomingCallMode: upcomingCallDate && upcomingCallTime && upcomingCallMode ? upcomingCallMode : undefined,
         reportUrls,
         reportNames
       };
@@ -620,6 +806,7 @@ export default function PatientIntakeClient() {
       const result = await saveCompleteConsultation(consultationData);
 
       if (result.success) {
+        clearConsultationDraft(draftKey);
         setIsSaved(true);
         setTimeout(async () => {
           await setNavContext("prescriptions", { patientId: patient?.id || id });
@@ -910,6 +1097,20 @@ export default function PatientIntakeClient() {
 
         {/* Section 5: Unified Prescription Card */}
         <SectionCard title="Prescription & Notes" icon={Syringe}>
+          <label className="mb-4 flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 bg-[#F8FAFC] px-4 py-3">
+            <input
+              type="checkbox"
+              checked={noPrescription}
+              onChange={(e) => setNoPrescription(e.target.checked)}
+              className="mt-0.5 h-4 w-4 accent-indigo-600"
+            />
+            <span>
+              <span className="block text-sm font-semibold text-gray-800">No prescription needed</span>
+              <span className="block text-xs text-gray-500">Complete this consultation with advice and notes only — no medicines.</span>
+            </span>
+          </label>
+
+          {!noPrescription && (
           <div className="bg-white border border-gray-200 rounded-[16px] overflow-hidden shadow-sm mb-6">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -997,6 +1198,7 @@ export default function PatientIntakeClient() {
               </button>
             </div>
           </div>
+          )}
 
           {/* Unified Prescription Notes Area inside the same card */}
           <div>
@@ -1016,7 +1218,7 @@ export default function PatientIntakeClient() {
                 suppressContentEditableWarning
                 onBlur={(e) => setPrescriptionNotes(e.currentTarget.innerHTML)}
                 className="w-full px-6 py-5 text-sm outline-none resize-none leading-relaxed text-gray-700 min-h-[150px] [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:mb-1"
-              >*continue of 3. src/app/(portal)/pro/patient/[id]/client.tsx* 
+              >
                 <ul>
                   <li>Continue medicines regularly.</li>
                   <li>Take with warm water.</li>
@@ -1118,16 +1320,71 @@ export default function PatientIntakeClient() {
                       <div>
                         <p className="text-xs font-bold text-emerald-800">Selected Scheduled Slot</p>
                         <p className="text-xs text-emerald-700 font-semibold mt-0.5">
-                          {new Date(upcomingCallDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} at {upcomingCallTime} ({upcomingCallMode === 'video' ? '📹 Video' : '🏥 Clinic'})
+                          {new Date(upcomingCallDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} at {upcomingCallTime}
+                          {upcomingCallMode === "video" ? " (📹 Video consultation)" : upcomingCallMode === "clinic" ? " (🏥 In clinic / In person)" : ""}
                         </p>
+                        {!followUpAppointmentId && !upcomingCallSlotId && (
+                          <p className="text-[11px] text-amber-700 font-semibold mt-0.5">From an earlier visit. Click "Change Date/Slot" and pick a slot to schedule it.</p>
+                        )}
+                        {!followUpAppointmentId && upcomingCallSlotId && !upcomingCallMode && (
+                          <p className="text-[11px] text-amber-700 font-semibold mt-0.5">Choose the consultation type below the time slots.</p>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
+                      {followUpAppointmentId ? (
+                        <span className="px-4 py-1.5 bg-emerald-100 text-emerald-700 rounded-lg text-xs font-bold flex items-center gap-1.5">
+                          ✓ Scheduled
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBookingFollowUp || !upcomingCallSlotId || !upcomingCallMode}
+                          onClick={async () => {
+                            if (!upcomingCallSlotId || !upcomingCallMode || !id) return;
+
+                            setIsBookingFollowUp(true);
+
+                            try {
+                              const response = await apiClient<{ data: { id: string } }>(
+                                "/api/appointments?action=book-follow-up",
+                                {
+                                  method: "POST",
+                                  body: JSON.stringify({
+                                    patientId: id,
+                                    slotId: upcomingCallSlotId,
+                                    mode: upcomingCallMode,
+                                    reasonForVisit: followUpInstructions || undefined,
+                                  }),
+                                },
+                              );
+
+                              setFollowUpAppointmentId(response.data.id);
+                              toast.success("Follow-up appointment scheduled");
+                            } catch (bookingError) {
+                              toast.error(
+                                bookingError instanceof Error
+                                  ? bookingError.message
+                                  : "Unable to schedule the follow-up appointment",
+                              );
+                            } finally {
+                              setIsBookingFollowUp(false);
+                            }
+                          }}
+                          className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5"
+                        >
+                          <Calendar className="w-3.5 h-3.5" />
+                          {isBookingFollowUp ? "Scheduling…" : "Schedule Follow-up"}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
                           setUpcomingCallDate("");
                           setUpcomingCallTime("");
+                          setUpcomingCallSlotId("");
+                          setUpcomingCallMode("");
+                          setFollowUpAppointmentId("");
                           setShowCalendarPanel(false);
                         }}
                         className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded-lg text-xs font-bold transition-all shadow-sm cursor-pointer flex items-center gap-1.5"
@@ -1135,13 +1392,15 @@ export default function PatientIntakeClient() {
                         <Trash2 className="w-3.5 h-3.5" />
                         Clear
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowCalendarPanel(!showCalendarPanel)}
-                        className="px-3 py-1.5 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 rounded-lg text-xs font-bold transition-all shadow-sm cursor-pointer"
-                      >
-                        {showCalendarPanel ? "Close Calendar" : "Change Date/Slot"}
-                      </button>
+                      {!followUpAppointmentId && (
+                        <button
+                          type="button"
+                          onClick={() => setShowCalendarPanel(!showCalendarPanel)}
+                          className="px-3 py-1.5 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 rounded-lg text-xs font-bold transition-all shadow-sm cursor-pointer"
+                        >
+                          {showCalendarPanel ? "Close Calendar" : "Change Date/Slot"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -1263,8 +1522,10 @@ export default function PatientIntakeClient() {
                                   onClick={() => {
                                     setUpcomingCallDate(selectedDate);
                                     setUpcomingCallTime(slot.startTime);
-                                    setUpcomingCallMode(slotModes[0]);
-                                    setShowCalendarPanel(false);
+                                    setUpcomingCallSlotId(slot.id);
+                                    // The practitioner picks video or in-person below; nothing is preselected.
+                                    setUpcomingCallMode("");
+                                    setFollowUpAppointmentId("");
                                   }}
                                   className={cn(
                                     "text-xs px-3 py-2.5 rounded-xl border transition-all duration-200 cursor-pointer active:scale-95 text-center flex flex-col items-center justify-center gap-1",
@@ -1284,6 +1545,42 @@ export default function PatientIntakeClient() {
                                 </button>
                               );
                             })}
+                          </div>
+                        )}
+
+                        {/* Consultation type for the chosen slot */}
+                        {upcomingCallSlotId && upcomingCallDate === selectedDate && !followUpAppointmentId && (
+                          <div className="mt-4 pt-4 border-t border-gray-100">
+                            <span className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
+                              Consultation type for {upcomingCallTime}
+                            </span>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Consultation type">
+                              {([
+                                { value: "video", label: "Video consultation", icon: Video },
+                                { value: "clinic", label: "In clinic / In person", icon: Building2 },
+                              ] as const).map(({ value, label, icon: Icon }) => (
+                                <label
+                                  key={value}
+                                  className={cn(
+                                    "flex items-center gap-2.5 px-3 py-2.5 rounded-xl border-2 cursor-pointer transition-all text-xs font-bold",
+                                    upcomingCallMode === value
+                                      ? "border-indigo-500 bg-indigo-50 text-indigo-800"
+                                      : "border-gray-200 hover:border-gray-300 text-gray-700"
+                                  )}
+                                >
+                                  <input
+                                    type="radio"
+                                    name="upcomingCallMode"
+                                    value={value}
+                                    checked={upcomingCallMode === value}
+                                    onChange={() => setUpcomingCallMode(value)}
+                                    className="accent-indigo-600"
+                                  />
+                                  <Icon className="w-4 h-4" />
+                                  {label}
+                                </label>
+                              ))}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1347,8 +1644,70 @@ export default function PatientIntakeClient() {
         </div>
 
         {/* Final Section: Save Consultation (Bottom scrolling position, not sticky) */}
-        <div className="flex justify-end gap-3 pt-4 pb-12">
-          <button className="flex items-center justify-center gap-2 bg-white hover:bg-gray-50 text-gray-700 font-semibold text-sm px-5 py-2.5 rounded-xl border border-gray-200 shadow-sm transition-all min-w-[120px]">
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-4 pb-12">
+          {draftStatus && !isSaved && (
+            <span
+              role="status"
+              className={cn(
+                "text-sm font-semibold flex items-center gap-1.5",
+                draftStatus.ok ? "text-emerald-600" : "text-rose-600"
+              )}
+            >
+              {draftStatus.ok ? "✓" : "!"} {draftStatus.text}
+            </span>
+          )}
+          {!isSaved && (
+            confirmCancel ? (
+              <div
+                role="alertdialog"
+                aria-label="Discard changes"
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2"
+              >
+                <span className="text-sm font-semibold text-rose-800">
+                  Discard your changes{hasDraft ? " and the saved draft" : ""}? The last saved record stays as it is.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setConfirmCancel(false)}
+                  className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Keep editing
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-rose-700"
+                >
+                  Discard &amp; go back
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmCancel(true)}
+                disabled={isSaving}
+                className="flex items-center justify-center bg-white hover:bg-gray-50 disabled:opacity-50 text-gray-700 font-semibold text-sm px-5 py-2.5 rounded-xl border border-gray-200 shadow-sm transition-all min-w-[110px]"
+              >
+                Cancel
+              </button>
+            )
+          )}
+          {hasDraft && !isSaved && !confirmCancel && (
+            <button
+              type="button"
+              onClick={handleDiscardDraft}
+              disabled={isSaving}
+              className="text-sm font-semibold text-gray-500 hover:text-rose-600 px-2 py-2.5 transition-colors disabled:opacity-50"
+            >
+              Discard draft
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleSaveDraft}
+            disabled={isSaving || isSaved}
+            className="flex items-center justify-center gap-2 bg-white hover:bg-gray-50 disabled:opacity-50 text-gray-700 font-semibold text-sm px-5 py-2.5 rounded-xl border border-gray-200 shadow-sm transition-all min-w-[120px]"
+          >
             Save Draft
           </button>
 

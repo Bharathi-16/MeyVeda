@@ -4,9 +4,10 @@ import { requireAuth } from "@/shared/auth/require-auth";
 import { AppError } from "@/shared/api/api-error";
 import { writeAuditLog } from "@/shared/security/audit-log";
 import { getRequestIp, getRequestUserAgent } from "@/shared/security/request-meta";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Internal server error";
+  return publicErrorMessage(error, "Internal server error");
 }
 
 export async function searchMedicinesController(req: NextRequest) {

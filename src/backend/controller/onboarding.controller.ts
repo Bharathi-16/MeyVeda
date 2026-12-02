@@ -12,6 +12,8 @@ import { AppError } from "@/shared/api/api-error";
 import { OnboardingService } from "../service/onboarding.service";
 import { writeAuditLog } from "@/shared/security/audit-log";
 import { getRequestIp, getRequestUserAgent } from "@/shared/security/request-meta";
+import { assertOnboardingAllowed } from "@/shared/auth/onboarding-guard";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 /**
  * POST /api/auth/onboard-doctor
@@ -22,6 +24,12 @@ export async function onboardDoctor(req: NextRequest) {
 
   if (!email || !fullName) {
     return errorResponse("Email and full name are required", 400);
+  }
+
+  try {
+    await assertOnboardingAllowed(req, email, "practitioner");
+  } catch (error: unknown) {
+    return errorResponse(publicErrorMessage(error, "Unauthorized"), error instanceof AppError ? error.statusCode : 401);
   }
 
   try {
@@ -59,7 +67,7 @@ export async function onboardDoctor(req: NextRequest) {
     
     return successResponse({ success: true, userId });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to save doctor profile";
+    const message = publicErrorMessage(error, "Failed to save doctor profile");
     return errorResponse(message, 500);
   }
 }
@@ -74,6 +82,12 @@ export async function onboardPatient(req: NextRequest) {
 
   if (!email || !fullName) {
     return errorResponse("Email and full name are required", 400);
+  }
+
+  try {
+    await assertOnboardingAllowed(req, email, "patient");
+  } catch (error: unknown) {
+    return errorResponse(publicErrorMessage(error, "Unauthorized"), error instanceof AppError ? error.statusCode : 401);
   }
 
   try {
@@ -124,7 +138,7 @@ export async function onboardPatient(req: NextRequest) {
   return successResponse({ success: true, userId });
   } catch (error: any) {
     console.error("[onboardPatient] error:", error);
-    return errorResponse(error.message || "Failed to onboard patient", 500);
+    return errorResponse(publicErrorMessage(error, "Failed to onboard patient"), 500);
   }
 }
 
@@ -138,7 +152,7 @@ export async function getVerificationQueue(req: NextRequest) {
     return successResponse(data);
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Failed to fetch verification queue";
+    const message = publicErrorMessage(error, "Failed to fetch verification queue");
     return errorResponse(message, statusCode);
   }
 }
@@ -168,7 +182,7 @@ export async function verifyDoctorController(
     return successResponse({ success: true });
   } catch (error: unknown) {
     const statusCode = error instanceof AppError ? error.statusCode : 400;
-    const message = error instanceof Error ? error.message : "Failed to update verification";
+    const message = publicErrorMessage(error, "Failed to update verification");
     return errorResponse(message, statusCode);
   }
 }

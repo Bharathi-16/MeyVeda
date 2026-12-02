@@ -37,6 +37,27 @@ export function SearchableSelect({ options, value, onChange, multi = false, plac
     if (open) setTimeout(() => searchRef.current?.focus(), 10);
   }, [open]);
 
+  // A list that becomes disabled (e.g. options reloading) shouldn't stay open and empty.
+  useEffect(() => {
+    if (disabled) {
+      setOpen(false);
+      setQuery("");
+    }
+  }, [disabled]);
+
+  // Escape closes the list, like a native select.
+  useEffect(() => {
+    if (!open) return;
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setOpen(false);
+        setQuery("");
+      }
+    }
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [open]);
+
   const filtered = options.filter((o) => o.toLowerCase().includes(query.trim().toLowerCase()));
 
   function toggle(option: string) {
@@ -114,7 +135,7 @@ export function SearchableSelect({ options, value, onChange, multi = false, plac
           </div>
           <div className="max-h-52 overflow-y-auto py-1">
             {filtered.length === 0 ? (
-              <p className="px-3.5 py-2.5 text-xs text-slate-400">No matches found.</p>
+              <p className="px-3.5 py-2.5 text-xs text-slate-400">{options.length === 0 ? emptyMessage : "No matches found."}</p>
             ) : (
               filtered.map((option) => {
                 const selected = value.includes(option);

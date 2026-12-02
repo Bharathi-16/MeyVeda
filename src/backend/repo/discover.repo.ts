@@ -1,8 +1,24 @@
 import { createClient } from "@/shared/db/supabase.server";
 import type { Practitioner } from "@/features/doctor/types/doctor.types";
 import { bookingMutex, toHHMM } from "./booking.repo";
-import { resolveActiveFeeRupees } from "@/lib/fee";
+import { resolveActiveFeeRupees, resolveConsultModes } from "@/lib/fee";
 import { ENABLE_VIDEO_CONSULTATION } from "@/lib/feature-flags";
+import { availabilityStateFromRow } from "./availability.repo";
+
+/**
+ * Patients see every doctor who finished availability setup — including
+ * doctors who paused bookings, so their profile can still be found and
+ * viewed. Only booking is switched off for paused doctors (no dates or
+ * slots, and the server refuses the booking).
+ */
+function isVisibleToPatients(row: Record<string, unknown>): boolean {
+  return availabilityStateFromRow(row).configured;
+}
+
+/** Whether patients can book this doctor right now. */
+function isBookableNow(row: Record<string, unknown>): boolean {
+  return availabilityStateFromRow(row).bookable;
+}
 
 
 export type DiscoverMetadata = {
@@ -52,10 +68,8 @@ function mapPractitioner(row: any): Practitioner {
     isVerified: row.verification_status === "verified" || row.hpr_verified === true,
     avatar: getInitials(row.full_name),
     languages: row.languages ?? [],
-    consultModes: row.base_clinic_fee
-      ? (["video", "clinic"] as ("video" | "clinic")[])
-      : (["video"] as ("video" | "clinic")[]),
-    nextAvailable: "Tomorrow",
+    consultModes: resolveConsultModes(row.base_video_fee, row.base_clinic_fee),
+    nextAvailable: isBookableNow(row) ? "Tomorrow" : "Not taking bookings",
     location: [row.city, row.state].filter(Boolean).join(", "),
     qualifications: row.qualifications ?? [],
     about: row.bio ?? "",
@@ -68,6 +82,7 @@ function mapPractitioner(row: any): Practitioner {
     city: row.city ?? "",
     clinicName: row.clinic_hospital_name ?? "",
     clinicAddress: row.clinic_hospital_address ?? "",
+    acceptingBookings: isBookableNow(row),
   };
 }
 
@@ -112,9 +127,11 @@ export class DiscoverRepository {
       query = query.contains("disciplines", [filters.discipline]);
     }
 
-    if (filters?.search) {
-      const s = `%${filters.search}%`;
-      query = query.or(`full_name.ilike.${s},specializations.cs.{${filters.search}}`);
+    // Strip PostgREST filter syntax (commas, parentheses, braces, quotes, wildcards) so the
+    // search text can't add extra conditions to the .or() filter.
+    const searchTerm = filters?.search?.replace(/[%,()*{}\\"]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+    if (searchTerm) {
+      query = query.or(`full_name.ilike.%${searchTerm}%,specializations.cs.{"${searchTerm}"}`);
     }
 
     // While video consultation is feature-flagged off, in-clinic is the fee patients
@@ -170,7 +187,7 @@ export class DiscoverRepository {
       throw new Error("Failed to fetch practitioners from database");
     }
 
-    return (data ?? []).map(mapPractitioner);
+    return (data ?? []).filter(isVisibleToPatients).map(mapPractitioner);
   }
 
   static async getPractitionerById(id: string): Promise<Practitioner | null> {
@@ -249,15 +266,17 @@ export class DiscoverRepository {
       throw new Error("Failed to fetch doctors from database");
     }
 
-    let filtered = (doctors || []).map((d: any) => ({
+    let filtered = (doctors || []).filter(isVisibleToPatients).map((d: any) => ({
       ...d,
       is_active: d.verification_status === "verified",
       consultation_fee: resolveActiveFeeRupees(d.base_video_fee, d.base_clinic_fee),
+      consult_modes: resolveConsultModes(d.base_video_fee, d.base_clinic_fee),
       verifications: [{ status: d.verification_status, hpr_id: d.hpr_id }],
       state: d.state ?? "",
       city: d.city ?? "",
       clinic_name: d.clinic_hospital_name ?? "",
       clinic_address: d.clinic_hospital_address ?? "",
+      accepting_bookings_now: isBookableNow(d),
     }));
 
     if (filters?.specialty) {
@@ -434,8 +453,18 @@ export class DiscoverRepository {
     date: string;
     time: string;
     familyMemberId?: string;
-  }): Promise<void> {
+  }): Promise<{ id: string }> {
     const supabase = await createClient();
+
+    // A doctor who paused new bookings keeps a visible profile but can't be booked.
+    const { data: doctorRow } = await supabase
+      .from("practitioners")
+      .select("*")
+      .eq("id", params.doctorProfileId)
+      .maybeSingle();
+    if (doctorRow && !isBookableNow(doctorRow)) {
+      throw new Error("This doctor is not accepting bookings right now. Please choose another doctor or try later.");
+    }
 
     const { data: patientProfile, error: patErr } = await supabase
       .from("patient_profiles")
@@ -481,7 +510,7 @@ export class DiscoverRepository {
         throw new Error("Slot no longer available.");
       }
 
-      const { error: apptError } = await supabase.from("appointments").insert({
+      const { data: inserted, error: apptError } = await supabase.from("appointments").insert({
         patient_profile_id: patientProfile.id,
         patient_id: resolvedPatientId,
         doctor_profile_id: params.doctorProfileId,
@@ -493,12 +522,13 @@ export class DiscoverRepository {
         scheduled_date: params.date,
         scheduled_time: formattedTime,
         duration_min: 30,
-      });
+      }).select("id").single();
 
       if (apptError) {
         console.error("[DiscoverRepository] bookNewDoctorAppointment error:", apptError.message);
         throw apptError;
       }
+      return { id: inserted.id };
     } finally {
       release();
     }

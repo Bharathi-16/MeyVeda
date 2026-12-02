@@ -1,4 +1,5 @@
 import { createClient } from "@/shared/db/supabase.server";
+import { classifyAppointment } from "@/shared/appointments/attendance";
 
 export class RegistryRepository {
   static async getPractitionerIdFromUserId(userId: string): Promise<string> {
@@ -11,6 +12,32 @@ export class RegistryRepository {
     return data?.id ?? userId;
   }
 
+  /**
+   * Which of `patientIds` have booked with this doctor: any appointment that
+   * wasn't cancelled (either booking flow), or a consultation with them.
+   */
+  static async getPatientIdsBookedWithPractitioner(practitionerId: string, patientIds: string[]): Promise<Set<string>> {
+    const ids = patientIds.filter(Boolean);
+    if (ids.length === 0) return new Set();
+    const supabase = await createClient();
+    const [appointments, consultations] = await Promise.all([
+      supabase
+        .from("appointments")
+        .select("patient_id")
+        .in("patient_id", ids)
+        .or(`practitioner_id.eq.${practitionerId},doctor_profile_id.eq.${practitionerId}`)
+        .neq("status", "cancelled"),
+      supabase.from("consultations").select("patient_id").in("patient_id", ids).eq("practitioner_id", practitionerId),
+    ]);
+    if (appointments.error) console.error("[RegistryRepository] Booked-family lookup failed:", appointments.error.message);
+    if (consultations.error) console.error("[RegistryRepository] Consulted-family lookup failed:", consultations.error.message);
+    return new Set(
+      [...(appointments.data ?? []), ...(consultations.data ?? [])]
+        .map((row: { patient_id: string | null }) => row.patient_id)
+        .filter((id): id is string => Boolean(id)),
+    );
+  }
+
   static async getPatientsForPractitioner(practitionerUserId: string): Promise<any[]> {
     const supabase = await createClient();
     const resolvedPractitionerId = await this.getPractitionerIdFromUserId(practitionerUserId);
@@ -18,11 +45,19 @@ export class RegistryRepository {
     const appointmentsByPatient: Record<string, any[]> = {};
     const patientsWithAppointmentToday = new Set<string>();
 
-    const { data: appointments } = await supabase
-      .from("appointments")
-      .select("patient_id, scheduled_date, scheduled_time, status")
-      .eq("practitioner_id", resolvedPractitionerId)
-      .neq("status", "cancelled");
+    const [{ data: appointments }, { data: practitionerSettings }] = await Promise.all([
+      supabase
+        .from("appointments")
+        .select("patient_id, scheduled_date, scheduled_time, status, mode, missed_by, patient_joined_at, video_status, session_ended_at")
+        // Bookings from the newer flow may only set doctor_profile_id.
+        .or(`practitioner_id.eq.${resolvedPractitionerId},doctor_profile_id.eq.${resolvedPractitionerId}`)
+        .neq("status", "cancelled"),
+      supabase.from("practitioners").select("slot_duration_min, buffer_min").eq("id", resolvedPractitionerId).maybeSingle(),
+    ]);
+    const cutoffOptions = {
+      slotDurationMin: practitionerSettings?.slot_duration_min,
+      bufferMin: practitionerSettings?.buffer_min,
+    };
 
     const ids = (appointments ?? [])
       .map((a: any) => {
@@ -294,11 +329,11 @@ export class RegistryRepository {
         }
       }
 
-      // Non-completed appointments (today, future, or an unattended past slot),
-      // shown in the Patient Search queue. Once a consultation is completed for
-      // one, it drops out of this list and shows up in Prescriptions instead.
+      // All of this doctor's (non-cancelled) appointments with the patient,
+      // sorted into the Today / Upcoming / Past tabs with the same rule as the
+      // patient's own Appointments page: Past holds completed visits, missed
+      // ones (and who missed) and ones still waiting for the prescription.
       const upcomingAppointments = patientAppts
-        .filter((a) => a.status !== "completed")
         .sort((a, b) => new Date(`${a.scheduled_date}T${a.scheduled_time || "00:00:00"}`).getTime() - new Date(`${b.scheduled_date}T${b.scheduled_time || "00:00:00"}`).getTime())
         .map((a) => {
           const dateObj = new Date(`${a.scheduled_date}T00:00:00`);
@@ -310,19 +345,24 @@ export class RegistryRepository {
             h = h % 12 || 12;
             displayTime = `${h}:${min} ${ampm}`;
           }
+          const classified = classifyAppointment(a, cutoffOptions);
+          const status =
+            classified.phase === "past" || a.scheduled_date < today
+              ? "past"
+              : a.scheduled_date === today
+              ? "today"
+              : "upcoming";
           return {
             dateRaw: a.scheduled_date,
+            timeRaw: a.scheduled_time || "00:00:00",
             date: dateObj.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }),
             day: dateObj.toLocaleDateString("en-IN", { weekday: "long" }),
             time: displayTime,
-            // Which tab (Today/Upcoming/Past) this appointment sits in — purely
-            // date-based, so a same-day appointment stays under "Today" even
-            // after it's been auto-marked missed.
-            status: a.scheduled_date === today ? "today" : a.scheduled_date > today ? "upcoming" : "missed",
-            // Whether the doctor actually missed it (DB enum value is
-            // "no_show") — checked separately so today's missed slots still
-            // show a "Missed" badge instead of just "Today".
-            isMissed: a.status === "no_show" || a.status === "missed",
+            status,
+            pastOutcome: status === "past" ? classified.pastOutcome ?? "missed" : undefined,
+            inSession: status !== "past" && a.status === "in_session",
+            missedBy: classified.missedBy ?? null,
+            patientLeft: classified.patientLeft,
           };
         });
 

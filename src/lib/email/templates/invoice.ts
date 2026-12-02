@@ -1,4 +1,6 @@
-import { renderEmailShell, toPlainTextRows, type EmailContent } from "./base";
+import { SITE_NAME } from "@/shared/config/site";
+import { escapeHtml, escapeRows, renderEmailShell, toPlainTextRows, type EmailContent } from "./base";
+import { withDrPrefix } from "@/shared/format/doctor-name";
 
 export type InvoiceTemplateInput = {
   patientName: string;
@@ -9,15 +11,15 @@ export type InvoiceTemplateInput = {
 
 export function invoiceTemplate(input: InvoiceTemplateInput): EmailContent {
   const rows = [
-    { label: "Practitioner", value: `Dr. ${input.practitionerName}` },
+    { label: "Practitioner", value: withDrPrefix(input.practitionerName) },
     { label: "Date", value: input.date },
     { label: "Total Amount", value: input.totalAmount },
   ];
 
   const html = renderEmailShell({
     heading: "Your Consultation Invoice",
-    intro: `Hi ${input.patientName}, please find your consultation invoice attached to this email.`,
-    rows,
+    intro: escapeHtml(`Hi ${input.patientName}, please find your consultation invoice attached to this email.`),
+    rows: escapeRows(rows),
     footerNote: "The full itemized invoice is attached as a PDF.",
   });
 
@@ -29,11 +31,11 @@ export function invoiceTemplate(input: InvoiceTemplateInput): EmailContent {
     toPlainTextRows(rows),
     "",
     "Regards,",
-    "MeyVeda Team",
+    `${SITE_NAME} Team`,
   ].join("\n");
 
   return {
-    subject: "Your MeyVeda consultation invoice",
+    subject: `Your ${SITE_NAME} consultation invoice`,
     html,
     text,
   };

@@ -5,6 +5,7 @@ import { AuthUser } from "./auth.types";
 import { Role } from "../security/roles";
 import { ROLE_PERMISSIONS } from "../security/role-permissions";
 import { AuthenticationError } from "@/shared/api/api-error";
+import { getAccountStatus } from "./account-status";
 
 /**
  * Cookie-based auth resolution for Server Components / Server Actions,
@@ -23,7 +24,12 @@ export async function getAuthUserFromCookies(): Promise<AuthUser> {
     throw new AuthenticationError();
   }
 
-  const role = payload.role as Role;
+  const status = await getAccountStatus(payload.id);
+  if (!status.active) {
+    throw new AuthenticationError();
+  }
+
+  const role = (status.role ?? payload.role) as Role;
   const permissions = ROLE_PERMISSIONS[role] || [];
 
   return {

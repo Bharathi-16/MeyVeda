@@ -1,5 +1,6 @@
 "use client";
 
+import { formatPhone } from "@/lib/utils/format";
 import { Suspense, useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -262,7 +263,7 @@ function EMRContent() {
             <div className="flex-1">
               <p className="text-sm font-semibold text-foreground">{patientName}</p>
               <p className="text-xs text-muted-foreground">{patientDemo}</p>
-              {isWalkIn && walkInPhone && <p className="text-xs text-muted-foreground">📱 +91 {walkInPhone}</p>}
+              {isWalkIn && walkInPhone && <p className="text-xs text-muted-foreground">📱 {formatPhone(walkInPhone)}</p>}
             </div>
             {isWalkIn ? (
               <span className="text-[10px] bg-amber-100 text-amber-700 font-medium px-2 py-0.5 rounded-full border border-amber-200">

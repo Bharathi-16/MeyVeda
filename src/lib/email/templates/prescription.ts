@@ -1,4 +1,6 @@
-import { renderEmailShell, type EmailContent } from "./base";
+import { SITE_NAME } from "@/shared/config/site";
+import { escapeHtml, renderEmailShell, type EmailContent } from "./base";
+import { withDrPrefix } from "@/shared/format/doctor-name";
 
 export type PrescriptionTemplateItem = {
   name: string;
@@ -33,9 +35,9 @@ export function prescriptionTemplate(
             .map(
               (item) => `
             <tr>
-              <td style="padding: 8px; font-size: 13px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${item.name}</td>
-              <td style="padding: 8px; font-size: 13px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${item.dose || "-"}${item.frequency ? ` · ${item.frequency}` : ""}</td>
-              <td style="padding: 8px; font-size: 13px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${item.durationDays ? `${item.durationDays} days` : "-"}</td>
+              <td style="padding: 8px; font-size: 13px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${escapeHtml(item.name)}</td>
+              <td style="padding: 8px; font-size: 13px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${escapeHtml(item.dose || "-")}${item.frequency ? ` · ${escapeHtml(item.frequency)}` : ""}</td>
+              <td style="padding: 8px; font-size: 13px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${item.durationDays ? `${escapeHtml(item.durationDays)} days` : "-"}</td>
             </tr>`,
             )
             .join("")}
@@ -46,11 +48,11 @@ export function prescriptionTemplate(
 
   const html = renderEmailShell({
     heading: "Your Prescription is Ready",
-    intro: `Hi ${input.patientName}, Dr. ${input.practitionerName} has issued a new prescription for you on ${input.date}.`,
+    intro: escapeHtml(`Hi ${input.patientName}, ${withDrPrefix(input.practitionerName)} has issued a new prescription for you on ${input.date}.`),
     bodyHtml: itemsHtml,
     footerNote: input.followUpDate
-      ? `Your follow-up is scheduled for ${input.followUpDate}. You can view the full prescription anytime from your MeyVeda dashboard.`
-      : "You can view the full prescription anytime from your MeyVeda dashboard.",
+      ? `Your follow-up is scheduled for ${escapeHtml(input.followUpDate)}. You can view the full prescription anytime from your ${SITE_NAME} dashboard.`
+      : `You can view the full prescription anytime from your ${SITE_NAME} dashboard.`,
   });
 
   const textItems = input.items
@@ -63,20 +65,20 @@ export function prescriptionTemplate(
   const text = [
     `Hi ${input.patientName},`,
     "",
-    `Dr. ${input.practitionerName} has issued a new prescription for you on ${input.date}.`,
+    `${withDrPrefix(input.practitionerName)} has issued a new prescription for you on ${input.date}.`,
     "",
     textItems,
     "",
     input.followUpDate ? `Follow-up: ${input.followUpDate}` : "",
     "",
     "Regards,",
-    "MeyVeda Team",
+    `${SITE_NAME} Team`,
   ]
     .filter(Boolean)
     .join("\n");
 
   return {
-    subject: "Your MeyVeda prescription is ready",
+    subject: `Your ${SITE_NAME} prescription is ready`,
     html,
     text,
   };

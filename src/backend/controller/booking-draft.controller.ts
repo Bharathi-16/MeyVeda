@@ -9,9 +9,10 @@ import {
   verifyBookingDraft,
   type BookingDraft,
 } from "@/lib/booking-draft";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Internal server error";
+  return publicErrorMessage(error, "Internal server error");
 }
 
 function getStatusCode(error: unknown): number {

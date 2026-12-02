@@ -1,7 +1,11 @@
-import { renderEmailShell, toPlainTextRows, type EmailContent } from "./base";
+import { SITE_NAME } from "@/shared/config/site";
+import { escapeHtml, escapeRows, renderEmailShell, toPlainTextRows, type EmailContent } from "./base";
+import { withDrPrefix } from "@/shared/format/doctor-name";
 
 export type AppointmentCancelledTemplateInput = {
   patientName: string;
+  /** Set when the appointment was for a family member — the email goes to the account owner (patientName). */
+  familyMemberName?: string;
   practitionerName: string;
   date: string;
   time: string;
@@ -12,32 +16,39 @@ export function appointmentCancelledTemplate(
   input: AppointmentCancelledTemplateInput,
 ): EmailContent {
   const rows = [
-    { label: "Practitioner", value: `Dr. ${input.practitionerName}` },
+    ...(input.familyMemberName ? [{ label: "Patient", value: input.familyMemberName }] : []),
+    { label: "Practitioner", value: withDrPrefix(input.practitionerName) },
     { label: "Date", value: input.date },
     { label: "Time", value: input.time },
     { label: "Reason", value: input.reason },
   ];
 
+  const intro = input.familyMemberName
+    ? `your family member ${input.familyMemberName}'s appointment below has been cancelled.`
+    : "the appointment below has been cancelled.";
+
   const html = renderEmailShell({
     heading: "Appointment Cancelled",
-    intro: `Hi ${input.patientName}, the appointment below has been cancelled.`,
-    rows,
-    footerNote: "If this was a mistake, you can book a new appointment anytime from your MeyVeda dashboard.",
+    intro: escapeHtml(`Hi ${input.patientName}, ${intro}`),
+    rows: escapeRows(rows),
+    footerNote: `If this was a mistake, you can book a new appointment anytime from your ${SITE_NAME} dashboard.`,
   });
 
   const text = [
     `Hi ${input.patientName},`,
     "",
-    "The following appointment has been cancelled.",
+    intro.charAt(0).toUpperCase() + intro.slice(1),
     "",
     toPlainTextRows(rows),
     "",
     "Regards,",
-    "MeyVeda Team",
+    `${SITE_NAME} Team`,
   ].join("\n");
 
   return {
-    subject: "Your MeyVeda appointment was cancelled",
+    subject: input.familyMemberName
+      ? `${input.familyMemberName}'s ${SITE_NAME} appointment was cancelled`
+      : `Your ${SITE_NAME} appointment was cancelled`,
     html,
     text,
   };

@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { ConsultationService } from "@/backend/service/consultation.service";
 import { getAuthUserFromCookies } from "@/shared/auth/get-auth-user-server";
 import { ArrowLeft, User, Activity, FileText, Pill, Stethoscope, Download, FileUp, Clock } from "lucide-react";
+import { sanitizeRichText } from "@/lib/sanitize-html";
 
 export default async function ConsultationDetailsPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -251,7 +252,7 @@ export default async function ConsultationDetailsPage({ params }: { params: Prom
               <div 
                 className="prose prose-sm max-w-none text-gray-700 bg-amber-50/30 p-5 rounded-xl border border-amber-100/50
                   [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:mb-1 [&_p]:mb-3 last:[&_p]:mb-0"
-                dangerouslySetInnerHTML={{ __html: rxNotes }} 
+                dangerouslySetInnerHTML={{ __html: sanitizeRichText(rxNotes) }} 
               />
             ) : (
               <p className="text-sm text-gray-500 italic">No additional notes provided.</p>

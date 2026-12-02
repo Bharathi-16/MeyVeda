@@ -2,12 +2,16 @@
  * Auth controller — handles login and JWT signing API endpoints.
  */
 import { NextRequest } from "next/server";
+import { auditRequest } from "@/shared/security/audit-log";
 import { createClient } from "@/shared/db/supabase.server";
 import { signAccessToken, signRefreshToken } from "@/lib/jwt";
 import { successResponse, errorResponse } from "@/lib/utils/response";
 import { cookies } from "next/headers";
 import { checkRateLimit } from "@/shared/security/rate-limit";
 import { getRequestIp } from "@/shared/security/request-meta";
+import { getAbhaLink } from "@/shared/auth/abha-link";
+import { isDevMasterOtp, isDevOtpShortcutEnabled } from "@/shared/auth/dev-otp";
+import { otpForStorage, otpMatches } from "@/shared/auth/otp-hash";
 
 /**
  * GET /api/auth/check-account?email=
@@ -18,6 +22,12 @@ export async function checkAccount(req: NextRequest) {
   const email = req.nextUrl.searchParams.get("email");
   if (!email) {
     return errorResponse("Email is required", 400);
+  }
+
+  // Without a limit this endpoint lets anyone test which emails have accounts.
+  const limit = checkRateLimit(`check-account:ip:${getRequestIp(req)}`, 20, 10 * 60);
+  if (!limit.allowed) {
+    return errorResponse(`Too many requests. Please try again in ${limit.retryAfterSeconds} seconds.`, 429);
   }
 
   const supabase: any = createClient();
@@ -35,7 +45,7 @@ export async function checkAccount(req: NextRequest) {
  * Triggers the Supabase Edge Function to send an OTP via Email/SMS.
  */
 export async function sendOtp(req: NextRequest) {
-  const { email } = await req.json();
+  const { email, intent } = await req.json();
 
   if (!email) {
     return errorResponse("Email is required", 400);
@@ -61,6 +71,23 @@ export async function sendOtp(req: NextRequest) {
 
   // Cast to any — database types are not yet generated
   const supabase: any = createClient();
+
+  // Create-account flow: an existing account must sign in instead, so no OTP is created or emailed for it.
+  // The sign-in page does not send an intent and is unaffected.
+  if (intent === "signup") {
+    const { data: existing } = await supabase.from("users").select("id").eq("email", normalizedEmail).maybeSingle();
+    if (existing) {
+      return errorResponse("An account with this email already exists. Please sign in instead.", 409);
+    }
+  }
+
+  // Sign-in flow: don't email a code to an address that has no account.
+  if (intent === "login") {
+    const { data: existing } = await supabase.from("users").select("id").eq("email", normalizedEmail).maybeSingle();
+    if (!existing) {
+      return errorResponse("No account found with this email. Please create an account first.", 404);
+    }
+  }
 
   // Try calling Supabase Edge function
   const { data, error } = await supabase.functions.invoke("send-otp", {
@@ -90,9 +117,7 @@ export async function sendOtp(req: NextRequest) {
     return successResponse({ success: true, message: "OTP sent successfully" });
   }
 
-  const isDevMode = !process.env.RESEND_API_KEY || process.env.RESEND_API_KEY === "YOUR_RESEND_API_KEY";
-
-  if (!isDevMode) {
+  if (!isDevOtpShortcutEnabled()) {
     // No SMTP credentials are configured in this app runtime, so we cannot actually deliver an
     // email here — returning "success" without sending one would silently strand the user.
     return errorResponse("Unable to send OTP. Please try again.", 502);
@@ -105,7 +130,7 @@ export async function sendOtp(req: NextRequest) {
 
   const { error: insertErr } = await supabase.from("email_otps").insert({
     email: email.toLowerCase(),
-    otp: otpCode,
+    otp: otpForStorage(email, otpCode),
     purpose: "email_validation",
     expires_at: expiresAt,
   });
@@ -178,8 +203,7 @@ export async function login(req: NextRequest) {
     return errorResponse("Too many attempts. Please request a new OTP.", 400);
   }
 
-  const isDevMode = !process.env.RESEND_API_KEY || process.env.RESEND_API_KEY === "YOUR_RESEND_API_KEY";
-  const isValid = otp === record.otp || (isDevMode && otp === "123456");
+  const isValid = otpMatches(email, otp, record.otp) || isDevMasterOtp(otp);
 
   if (!isValid) {
     await supabase
@@ -201,9 +225,14 @@ export async function login(req: NextRequest) {
   // Get user details from database
   const { data: dbUser, error: userError } = await supabase
     .from("users")
-    .select("id, email, mobile, role")
-    .eq("email", email)
+    .select("id, email, mobile, role, is_active")
+    .eq("email", String(email).toLowerCase())
     .single();
+
+  // A suspended account (admin set users.is_active = false) must not get a session.
+  if (dbUser && dbUser.is_active === false) {
+    return errorResponse("This account has been suspended. Please contact support.", 403);
+  }
 
   if (userError || !dbUser) {
     // New user — OTP is verified, but profile doesn't exist yet
@@ -260,6 +289,10 @@ export async function login(req: NextRequest) {
   } else {
     // Non-profile roles (admin, super_admin, ...) have no per-role table to check.
     hasProfile = true;
+    // users has no name column; show the role rather than "Unknown".
+    if (dbUser.role === "admin" || dbUser.role === "super_admin") {
+      name = dbUser.role === "super_admin" ? "Super Admin" : "Admin";
+    }
   }
 
   if (!hasProfile) {
@@ -301,6 +334,10 @@ export async function login(req: NextRequest) {
     maxAge: 7 * 24 * 60 * 60, // 7 days
   });
 
+  auditRequest(req, { id: dbUser.id, role: dbUser.role }, { action: "login", module: "auth", recordId: dbUser.id });
+
+  const abha = await getAbhaLink(supabase, dbUser.id);
+
   return successResponse({
     // Return user info. We don't need to return the token to the client body
     // since it's now securely handled via HttpOnly cookies.
@@ -309,7 +346,8 @@ export async function login(req: NextRequest) {
       phone: dbUser.mobile,
       role: dbUser.role,
       name,
-      abhaLinked: true,
+      abhaLinked: abha.abhaLinked,
+      abhaAddress: abha.abhaAddress,
       email: dbUser.email,
       assistantStatus,
       linkedDoctorName,
@@ -337,25 +375,41 @@ export async function refresh(req: NextRequest) {
     return errorResponse("Invalid or expired refresh token", 401);
   }
 
+  // Re-check the account before extending the session: a suspended or deleted
+  // user must not keep refreshing, and a role change takes effect here.
+  const supabase: any = createClient();
+  const { data: currentUser } = await supabase
+    .from("users")
+    .select("role, is_active")
+    .eq("id", payload.id)
+    .maybeSingle();
+
+  if (!currentUser || currentUser.is_active === false) {
+    cookieStore.delete("access_token");
+    cookieStore.delete("refresh_token");
+    return errorResponse("Your session is no longer valid. Please sign in again.", 401);
+  }
+
   // Sign new Tokens
   const tokenPayload = {
     id: payload.id,
     email: payload.email,
     phone: payload.phone,
-    role: payload.role,
+    role: currentUser.role ?? payload.role,
     name: payload.name,
   };
 
   const newAccessToken = await signAccessToken(tokenPayload);
   const newRefreshToken = await signRefreshToken(tokenPayload);
 
-  // Set new cookies
+  // Set new cookies (same lifetimes as login)
+  const isDev = process.env.NODE_ENV !== "production";
   cookieStore.set("access_token", newAccessToken, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
     path: "/",
-    maxAge: 15 * 60, // 15 minutes
+    maxAge: isDev ? 7 * 24 * 60 * 60 : 15 * 60,
   });
 
   cookieStore.set("refresh_token", newRefreshToken, {

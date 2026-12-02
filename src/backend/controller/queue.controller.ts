@@ -2,9 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { QueueService } from "../service/queue.service";
 import { requireAuth } from "@/shared/auth/require-auth";
 import { AppError } from "@/shared/api/api-error";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Internal server error";
+  return publicErrorMessage(error, "Internal server error");
 }
 
 export async function getTodayQueueController(req: NextRequest) {

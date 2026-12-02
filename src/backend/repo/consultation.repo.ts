@@ -65,6 +65,8 @@ export type SaveCompleteConsultationInput = {
     timing?: string;
   }[];
   prescriptionNotes?: string;
+  /** The doctor explicitly chose "No prescription needed" — advice/notes only, no medicines. */
+  noPrescription?: boolean;
   followUpInstructions?: string;
   followUpDate?: string;
   upcomingCallDate?: string;
@@ -138,6 +140,48 @@ export class ConsultationRepository {
     return data ?? [];
   }
 
+  /** Completed consultations and prescriptions across a set of patients (account owner + family). */
+  static async getRecordCountsForPatients(patientIds: string[]): Promise<{ consultations: number; prescriptions: number }> {
+    if (patientIds.length === 0) return { consultations: 0, prescriptions: 0 };
+    const supabase = await createClient();
+    const [consultations, prescriptions] = await Promise.all([
+      supabase.from("consultations").select("id", { count: "exact", head: true }).in("patient_id", patientIds),
+      supabase.from("prescriptions").select("id", { count: "exact", head: true }).in("patient_id", patientIds),
+    ]);
+
+    if (consultations.error || prescriptions.error) {
+      console.error(
+        "[ConsultationRepository] Error counting patient records:",
+        consultations.error?.message || prescriptions.error?.message,
+      );
+    }
+    return { consultations: consultations.count ?? 0, prescriptions: prescriptions.count ?? 0 };
+  }
+
+  /**
+   * For a family member's patients.id: the account owner's email and name
+   * (family members have no login/email of their own). Null otherwise.
+   */
+  static async getFamilyOwnerEmailRecipient(patientId: string): Promise<{ email: string; name: string } | null> {
+    const supabase = await createClient();
+    const { data: familyRow } = await supabase
+      .from("family_members")
+      .select("owner_patient_id")
+      .eq("patient_id", patientId)
+      .limit(1)
+      .maybeSingle();
+    if (!familyRow?.owner_patient_id) return null;
+
+    const { data: owner } = await supabase
+      .from("patients")
+      .select("full_name, user:users ( email )")
+      .eq("id", familyRow.owner_patient_id)
+      .maybeSingle();
+    const ownerUser: any = owner ? (Array.isArray(owner.user) ? owner.user[0] : owner.user) : null;
+    if (!ownerUser?.email) return null;
+    return { email: ownerUser.email, name: owner?.full_name || "Patient" };
+  }
+
   static async getConsultationOwner(consultationId: string): Promise<{ patient_id: string; practitioner_id: string } | null> {
     const supabase = await createClient();
     const { data, error } = await supabase
@@ -192,12 +236,14 @@ export class ConsultationRepository {
     // clicked "Consult" from their queue), reuse it and mark it completed so
     // its original scheduled date/time is preserved everywhere it's displayed
     // — instead of fabricating a brand-new appointment at a mock time.
+    // Saving the consultation is the only step that completes an appointment:
+    // an in-session / awaiting-notes one moves to completed here.
     let apt: { id: string } | null = null;
 
     if (payload.appointmentId) {
       const { data: existingAppt, error: fetchErr } = await supabase
         .from("appointments")
-        .select("id")
+        .select("id, session_started_at, session_ended_at")
         .eq("id", payload.appointmentId)
         .eq("practitioner_id", practId)
         .eq("patient_id", patId)
@@ -210,7 +256,13 @@ export class ConsultationRepository {
       if (existingAppt) {
         const { error: updateErr } = await supabase
           .from("appointments")
-          .update({ status: "completed" })
+          .update({
+            status: "completed",
+            // In-clinic consults have no call to end — close the session here.
+            session_ended_at: existingAppt.session_started_at
+              ? existingAppt.session_ended_at ?? new Date().toISOString()
+              : existingAppt.session_ended_at,
+          })
           .eq("id", existingAppt.id);
 
         if (updateErr) throw new Error("Appointment update failed: " + updateErr.message);
@@ -331,15 +383,22 @@ export class ConsultationRepository {
     const bloodGroupVal = payload.bloodGroup || null;
     const addressVal = payload.address || null;
 
-    await supabase
-      .from("patients")
-      .update({
-        height: heightVal,
-        weight: weightVal,
-        blood_group: bloodGroupVal,
-        address: addressVal,
-      })
-      .eq("id", patId);
+    // Only overwrite what this save actually provides — a blank field must not
+    // wipe the address / blood group / height / weight already on the profile.
+    const profileUpdate: Record<string, unknown> = {};
+    if (heightVal !== null) profileUpdate.height = heightVal;
+    if (weightVal !== null) profileUpdate.weight = weightVal;
+    if (bloodGroupVal !== null) profileUpdate.blood_group = bloodGroupVal;
+    if (addressVal !== null) profileUpdate.address = addressVal;
+    const { address: _familyAddress, ...familyUpdate } = profileUpdate;
+    const hasProfileUpdate = Object.keys(profileUpdate).length > 0;
+
+    if (hasProfileUpdate) {
+      await supabase
+        .from("patients")
+        .update(profileUpdate)
+        .eq("id", patId);
+    }
 
     const { data: patRow } = await supabase
       .from("patients")
@@ -347,27 +406,18 @@ export class ConsultationRepository {
       .eq("id", patId)
       .single();
 
-    if (patRow?.user_id) {
+    if (patRow?.user_id && hasProfileUpdate) {
       await supabase
         .from("patient_profiles")
-        .update({
-          height: heightVal,
-          weight: weightVal,
-          blood_group: bloodGroupVal,
-          address: addressVal,
-        })
+        .update(profileUpdate)
         .eq("user_id", patRow.user_id);
-    } else {
+    } else if (!patRow?.user_id && Object.keys(familyUpdate).length > 0) {
       // Family members have no `user_id`/`patient_profiles` row — the doctor's
       // save is the only place their height/weight/blood group ever get
       // recorded, so mirror it onto their family_members row too.
       await supabase
         .from("family_members")
-        .update({
-          height: heightVal,
-          weight: weightVal,
-          blood_group: bloodGroupVal,
-        })
+        .update(familyUpdate)
         .eq("patient_id", patId);
     }
 
@@ -388,8 +438,8 @@ export class ConsultationRepository {
 
     if (rxErr) throw new Error("Prescription insertion failed: " + rxErr.message);
 
-    // 6. Create prescription items
-    if (payload.medicines && payload.medicines.length > 0) {
+    // 6. Create prescription items (none when the doctor chose "No prescription needed")
+    if (!payload.noPrescription && payload.medicines && payload.medicines.length > 0) {
       const itemsToInsert = payload.medicines
         .map((m, idx: number) => ({
           prescription_id: rx.id,
@@ -683,9 +733,24 @@ export class ConsultationRepository {
     // family.repo.ts, so it's read the same way as a self-registered patient.
     const { data: familyMember } = await supabase
       .from("family_members")
-      .select("relationship, phone")
+      .select("relationship, phone, owner_patient_id")
       .eq("patient_id", cleanId)
       .maybeSingle();
+
+    // A family member without an address of their own defaults to the address of
+    // the account owner who created their profile.
+    let ownerAddress: string | null = null;
+    if (familyMember?.owner_patient_id && !dbProfile?.address && !dbPat.address) {
+      const { data: owner } = await supabase
+        .from("patients")
+        .select("address, user_id")
+        .eq("id", familyMember.owner_patient_id)
+        .maybeSingle();
+      const { data: ownerProfile } = owner?.user_id
+        ? await supabase.from("patient_profiles").select("address").eq("user_id", owner.user_id).maybeSingle()
+        : { data: null };
+      ownerAddress = ownerProfile?.address || owner?.address || null;
+    }
 
     const dob = dbPat.date_of_birth;
     let age = 0;
@@ -711,7 +776,7 @@ export class ConsultationRepository {
       height: dbProfile?.height || dbPat.height || null,
       weight: dbProfile?.weight || dbPat.weight || null,
       bloodGroup: dbProfile?.blood_group || dbPat.blood_group || "",
-      address: dbProfile?.address || dbPat.address || "Bangalore, India",
+      address: dbProfile?.address || dbPat.address || ownerAddress || "",
     };
 
     // 4. Fetch Consultations, EMR Notes, and Prescriptions
@@ -880,6 +945,8 @@ export class ConsultationRepository {
           duration: "20 min",
           mode: c.mode || "clinic",
           doctor: docName,
+          /** Which doctor saw the patient — used so a follow-up only carries over for that doctor. */
+          practitionerId: (c.practitioner?.id as string | undefined) ?? null,
           specialty: c.practitioner?.specializations?.[0] || "Ayurveda",
           doctorInitials: initials,
           isYou: false,

@@ -51,6 +51,7 @@ import {
   Sun,
   Moon
 } from "lucide-react";
+import { withDrPrefix } from "@/shared/format/doctor-name";
 
 function getPeriod(timeStr: string): "Morning" | "Afternoon" | "Evening" {
   const isPM = timeStr.toLowerCase().includes("pm");
@@ -82,6 +83,12 @@ function parseSlotDateTime(dateStr: string, timeStr: string): Date | null {
   const [year, month, day] = dateStr.split("-").map(Number);
   if (!year || !month || !day) return null;
   return new Date(year, month - 1, day, hours, minutes, 0, 0);
+}
+
+/** Minutes since midnight for "9:50 AM"-style times; unknown formats sort last. */
+function toMinutes(timeStr: string): number {
+  const d = parseSlotDateTime("2000-01-01", timeStr.trim());
+  return d ? d.getHours() * 60 + d.getMinutes() : Number.MAX_SAFE_INTEGER;
 }
 
 const disciplineStyles: Record<string, { bg: string; text: string; border: string; gradient: string }> = {
@@ -221,6 +228,7 @@ export default function DoctorProfileClient() {
 
   const [selectedDateState, setSelectedDateState] = useState("");
   const [selectedSlot, setSelectedSlot] = useState<{ id: string; startTime: string; timeValue: string; modes: ("video" | "clinic")[]; } | null>(null);
+  const [isStartingBooking, setIsStartingBooking] = useState(false);
 
   const [currentMonth, setCurrentMonth] = useState(new Date().getMonth());
   const [currentYear, setCurrentYear] = useState(new Date().getFullYear());
@@ -456,7 +464,7 @@ export default function DoctorProfileClient() {
                   {doctor.isVerified && (
                     <span className="inline-flex items-center gap-0.5 text-[9px] font-extrabold uppercase tracking-widest bg-emerald-500/5 text-emerald-700 px-2.5 py-1 rounded-full border border-emerald-500/15 shadow-3xs leading-none select-none">
                       <ShieldCheck size={10} className="stroke-[2.5]" />
-                      HPR Verified
+                      Verified
                     </span>
                   )}
                 </div>
@@ -549,6 +557,11 @@ export default function DoctorProfileClient() {
               <div className="text-center w-full py-4 text-xs text-muted-foreground">
                 <div className="w-5 h-5 rounded-full border-2 border-herb-green border-t-transparent animate-spin mx-auto mb-2" />
                 Loading calendar availability...
+              </div>
+            ) : isLegacy && legacyDoc?.acceptingBookings === false ? (
+              <div className="w-full rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 leading-relaxed">
+                <p className="font-bold mb-0.5">Not taking new bookings right now</p>
+                <p>{doctor?.name ? `${withDrPrefix(doctor.name)} has` : "This doctor has"} paused new appointments. Please check back later or choose another doctor.</p>
               </div>
             ) : !rawAvailableDates || rawAvailableDates.length === 0 ? (
               <div className="text-center w-full py-3 text-xs text-muted-foreground">No available booking dates.</div>
@@ -679,18 +692,26 @@ export default function DoctorProfileClient() {
                         <span>{period}</span>
                       </p>
                       <div className="flex flex-wrap gap-1.5">
-                        {/* Render my booked slot in amber within its time period group */}
-                        {showMySlotInThisPeriod && myBookedSlotForThisDate && (
-                          <div
+                        {/* My booked slot sits in time order among the open slots. */}
+                        {[
+                          ...periodSlots.map((slot) => ({ kind: "open" as const, slot, time: slot.startTime })),
+                          ...(showMySlotInThisPeriod && myBookedTimeStr ? [{ kind: "mine" as const, slot: null, time: myBookedTimeStr }] : []),
+                        ]
+                          .sort((a, b) => toMinutes(a.time) - toMinutes(b.time))
+                          .map((entry) => {
+                            if (entry.kind === "mine") {
+                              return (
+                                <div
+                                  key="my-booking"
                             className="text-[11px] px-3 py-1.5 rounded-xl border border-amber-400 bg-amber-400/20 text-amber-800 font-bold shadow-sm flex items-center gap-1 cursor-default select-none"
                             title="You have booked this slot"
                           >
                             <Check size={11} className="text-amber-600" strokeWidth={3} />
                             <span>{myBookedSlotForThisDate.date.split(/ · |, /)[1] || "—"}</span>
                           </div>
-                        )}
-
-                        {periodSlots.map((slot) => {
+                              );
+                            }
+                            const slot = entry.slot;
                           const isActiveSlot = selectedSlot?.id === slot.id;
                           const slotModes: ("video" | "clinic")[] = slot.modes || (slot.mode ? [slot.mode] : []);
 
@@ -701,17 +722,7 @@ export default function DoctorProfileClient() {
                           return (
                             <button
                               key={slot.id}
-                              onClick={() => {
-                                setSelectedSlot(slot);
-                                void goToBooking({
-                                  doctorId: doctor.id,
-                                  slotId: slot.id,
-                                  slot: slot.startTime,
-                                  date: selectedDate,
-                                  mode: slotModes[0],
-                                  availableModes: slotModes,
-                                });
-                              }}
+                              onClick={() => setSelectedSlot({ ...slot, modes: slotModes })}
                               className={cn(
                                 "text-[11px] px-3 py-1.5 rounded-xl border transition-all duration-200 cursor-pointer active:scale-95",
                                 baseClass
@@ -732,9 +743,38 @@ export default function DoctorProfileClient() {
 
             {/* Booking action panel */}
             <div className="pt-4 border-t border-neutral-100 select-none">
-              <div className="w-full py-3.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 bg-neutral-100 text-neutral-400 border border-neutral-200/60">
-                <span>Select a Time Slot</span>
-              </div>
+              <button
+                type="button"
+                disabled={!canBook || isStartingBooking}
+                onClick={async () => {
+                  if (!selectedSlot || !doctor) return;
+                  setIsStartingBooking(true);
+                  await goToBooking({
+                    doctorId: doctor.id,
+                    slotId: selectedSlot.id,
+                    slot: selectedSlot.startTime,
+                    date: selectedDate,
+                    mode: selectedSlot.modes[0],
+                    availableModes: selectedSlot.modes,
+                  });
+                  setIsStartingBooking(false);
+                }}
+                className={cn(
+                  "w-full py-3.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 border",
+                  canBook
+                    ? "bg-herb-green hover:bg-herb-green-light text-white border-herb-green shadow-xs hover:shadow-md active:scale-[0.99] cursor-pointer"
+                    : "bg-neutral-100 text-neutral-400 border-neutral-200/60 cursor-not-allowed"
+                )}
+              >
+                {canBook ? (
+                  <>
+                    <span>{isStartingBooking ? "Please wait…" : `Continue with ${selectedSlot?.startTime}`}</span>
+                    {!isStartingBooking && <ChevronRight size={14} />}
+                  </>
+                ) : (
+                  <span>Select a Time Slot</span>
+                )}
+              </button>
             </div>
           </div>
         </div>

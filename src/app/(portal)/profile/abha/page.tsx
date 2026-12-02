@@ -19,7 +19,7 @@ export default function AbhaPage() {
   const [linked, setLinked] = useState(user?.abhaLinked ?? false);
   const [consents, setConsents] = useState(CONSENT_ITEMS);
 
-  const abhaId = linked ? `${user?.phone?.slice(-4) ?? "0000"}@abha` : null;
+  const abhaId = linked ? user?.abhaAddress ?? null : null;
 
   function handleLink() {
     if (!abhaInput.trim()) return;
@@ -27,7 +27,7 @@ export default function AbhaPage() {
     setTimeout(() => {
       setLinking(false);
       setLinked(true);
-      updateUser({ abhaLinked: true });
+      updateUser({ abhaLinked: true, abhaAddress: abhaInput.trim() });
     }, 1800);
   }
 
@@ -64,7 +64,7 @@ export default function AbhaPage() {
                 <p className="text-xs text-muted-foreground mt-1">{abhaId}</p>
                 <p className="text-xs text-herb-green mt-1 font-medium">Your records are synced with the ABDM ecosystem</p>
                 <button
-                  onClick={() => { setLinked(false); updateUser({ abhaLinked: false }); }}
+                  onClick={() => { setLinked(false); updateUser({ abhaLinked: false, abhaAddress: undefined }); }}
                   className="mt-3 text-xs text-red-500 hover:underline"
                 >
                   Unlink ABHA

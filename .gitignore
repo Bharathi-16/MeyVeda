@@ -48,3 +48,9 @@ supabase/.temp
 supabase/.branches
 supabase/functions/.env
 supabase/.env.functions
+# Claude Code local settings
+.claude/settings.local.json
+
+# Security audit (keep local, repo is public)
+SECURITY_AND_FUNCTIONAL_ISSUES.md
+YurCore_Security_Audit_Report.pdf

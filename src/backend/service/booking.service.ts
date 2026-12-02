@@ -3,6 +3,8 @@ import { AppointmentsRepository } from "../repo/appointments.repo";
 import { EmailService } from "./email.service";
 import { AuthUser } from "@/shared/auth/auth.types";
 import { AppError } from "@/shared/api/api-error";
+import { InAppNotifications } from "./in-app-notification.service";
+import { after } from "next/server";
 
 function formatDisplayDate(dateStr?: string | null): string {
   if (!dateStr) return "";
@@ -56,17 +58,28 @@ export class BookingService {
 
     const appointment = await BookingRepository.bookAppointment(scopedInput);
 
-    const emailDetails = await AppointmentsRepository.getAppointmentEmailDetails(appointment.id);
-    if (emailDetails) {
-      await EmailService.sendAppointmentBooked(emailDetails.patientEmail, {
-        patientName: emailDetails.patientName,
-        practitionerName: emailDetails.practitionerName,
-        date: formatDisplayDate(emailDetails.scheduledDate),
-        time: formatDisplayTime(emailDetails.scheduledTime),
-        mode: emailDetails.mode === "clinic" ? "clinic" : "video",
-        fee: formatFee(emailDetails.feePaise),
-      });
-    }
+    // The booking is saved; confirm it to the patient right away and send the
+    // email + in-app notices after the response, so a slow mail server doesn't
+    // keep the patient waiting (or fail a booking that already succeeded).
+    after(async () => {
+      try {
+        const emailDetails = await AppointmentsRepository.getAppointmentEmailDetails(appointment.id);
+        if (emailDetails) {
+          await EmailService.sendAppointmentBooked(emailDetails.patientEmail, {
+            patientName: emailDetails.patientName,
+            familyMemberName: emailDetails.familyMemberName,
+            practitionerName: emailDetails.practitionerName,
+            date: formatDisplayDate(emailDetails.scheduledDate),
+            time: formatDisplayTime(emailDetails.scheduledTime),
+            mode: emailDetails.mode === "clinic" ? "clinic" : "video",
+            fee: formatFee(emailDetails.feePaise),
+          });
+        }
+      } catch (error) {
+        console.error("[BookingService] Booking confirmation email failed:", error);
+      }
+      await InAppNotifications.appointmentBooked(appointment.id);
+    });
   }
 
   static async cancelAppointment(
@@ -97,12 +110,15 @@ export class BookingService {
     if (emailDetails) {
       await EmailService.sendAppointmentCancelled(emailDetails.patientEmail, {
         patientName: emailDetails.patientName,
+        familyMemberName: emailDetails.familyMemberName,
         practitionerName: emailDetails.practitionerName,
         date: formatDisplayDate(emailDetails.scheduledDate),
         time: formatDisplayTime(emailDetails.scheduledTime),
         reason: reason.trim(),
       });
     }
+    await InAppNotifications.appointmentCancelled(appointmentId, reason);
+    await AppointmentsRepository.notifyPractitionerOfCancellation(appointmentId);
   }
 
   static async submitRating(

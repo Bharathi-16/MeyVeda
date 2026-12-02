@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { setNavContext } from "@/lib/nav-context-client";
 import { ENABLE_VIDEO_CONSULTATION } from "@/lib/feature-flags";
 import type { AppointmentRow } from "@/features/appointments/appointments.type";
+import { MISSED_BY_LABEL_FOR_PATIENT } from "@/shared/appointments/attendance";
 import {
   Calendar,
   CheckCircle2,
@@ -20,6 +21,8 @@ import {
   Star,
   FileText,
   Stethoscope,
+  UserRound,
+  Users,
 } from "lucide-react";
 
 type Tab = "upcoming" | "past" | "cancelled";
@@ -47,17 +50,6 @@ function getDoctorInitials(name: string) {
   const parts = cleanName.split(" ").filter(Boolean);
   if (parts.length > 1) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
   return cleanName.slice(0, 2).toUpperCase();
-}
-
-// Helper to deterministically generate doctor meta details
-function getDoctorMeta(doctorName: string, specialty: string) {
-  const hash = doctorName.split("").reduce((acc, char) => acc + char.charCodeAt(0), 0);
-  const qualifications = specialty.includes("Homeopathy") ? ["BHMS", "MD"] :
-                         specialty.includes("Naturopathy") ? ["BNYS", "ND"] :
-                         specialty.includes("Unani") ? ["BUMS"] :
-                         specialty.includes("Siddha") ? ["BSMS"] : ["BAMS", "MD (Ayur)"];
-  const languages = hash % 2 === 0 ? ["English", "Hindi"] : ["English", "Tamil", "Hindi"];
-  return { qualifications, languages };
 }
 
 function splitDateTime(dateText: string): { d: string; t: string } {
@@ -145,6 +137,7 @@ export default function AppointmentsPage() {
   const uniqueDoctors = Object.entries(doctorGroups).map(([name, list]) => ({
     name,
     specialty: list[0]?.specialty || "Ayurveda",
+    qualifications: list[0]?.qualifications ?? [],
     list,
     totalCount: list.length,
     upcomingCount: list.filter((a) => a.status === "upcoming").length,
@@ -217,11 +210,18 @@ export default function AppointmentsPage() {
     const { d: dateOnly, t: timeOnly } = splitDateTime(appt.date);
 
     const isMissed = isPast && appt.pastOutcome === "missed";
+    const isAwaitingNotes = isPast && appt.pastOutcome === "awaiting_notes";
 
-    const statusPill = isUpcoming
+    const statusPill = isUpcoming && appt.inSession
+      ? { label: "In Session", cls: "bg-emerald-50 text-emerald-700 border-emerald-100" }
+      : isUpcoming && appt.arrived
+      ? { label: "Arrived", cls: "bg-indigo-50 text-indigo-700 border-indigo-100" }
+      : isUpcoming
       ? { label: "Confirmed", cls: "bg-emerald-50 text-emerald-700 border-emerald-100" }
       : isMissed
       ? { label: "Missed", cls: "bg-amber-50 text-amber-700 border-amber-100" }
+      : isAwaitingNotes
+      ? { label: "Prescription Pending", cls: "bg-violet-50 text-violet-700 border-violet-100" }
       : isPast
       ? { label: "Completed", cls: "bg-slate-100 text-slate-500 border-slate-200" }
       : { label: "Cancelled", cls: "bg-red-50 text-red-500 border-red-100" };
@@ -250,6 +250,28 @@ export default function AppointmentsPage() {
                 )}
               </div>
 
+              {appt.bookedFor && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border",
+                      appt.bookedFor.isFamilyMember
+                        ? "bg-indigo-50 text-indigo-700 border-indigo-100"
+                        : "bg-slate-50 text-slate-700 border-slate-200"
+                    )}
+                  >
+                    {appt.bookedFor.isFamilyMember ? <Users size={12} /> : <UserRound size={12} />}
+                    <span className="text-slate-500 font-medium">For</span>
+                    <span className="capitalize">{appt.bookedFor.name}</span>
+                  </span>
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                    {appt.bookedFor.isFamilyMember
+                      ? `Family member${appt.bookedFor.relationship ? ` · ${appt.bookedFor.relationship}` : ""}`
+                      : "Account owner"}
+                  </span>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-600 font-medium">
                 <span className="flex items-center gap-1.5">
                   {ENABLE_VIDEO_CONSULTATION && appt.mode === "video" ? (
@@ -266,6 +288,18 @@ export default function AppointmentsPage() {
                   </span>
                 )}
               </div>
+
+              {isMissed && appt.missedBy && (
+                <p className="text-[11px] text-amber-700 font-semibold">
+                  {appt.patientLeft ? "Closed — you left before the consultation" : MISSED_BY_LABEL_FOR_PATIENT[appt.missedBy]}
+                </p>
+              )}
+
+              {isAwaitingNotes && (
+                <p className="text-[11px] text-violet-700">
+                  Your consultation is done — your doctor is preparing your prescription.
+                </p>
+              )}
 
               {isCancelled && appt.reason && (
                 <p className="text-[11px] text-red-600">
@@ -307,7 +341,7 @@ export default function AppointmentsPage() {
                 </button>
               ) : null}
 
-              {isUpcoming && (
+              {isUpcoming && !appt.inSession && !appt.arrived && (
                 <button
                   onClick={() => setCancellingId(cancellingId === appt.id ? null : appt.id)}
                   className="py-2 px-4 rounded-full border border-neutral-200 hover:border-red-200 hover:bg-red-50 text-neutral-500 hover:text-red-500 text-xs font-bold transition-all cursor-pointer"
@@ -409,7 +443,10 @@ export default function AppointmentsPage() {
               </div>
               <div>
                 <p className="text-[9px] text-slate-500 uppercase font-bold tracking-wider">Completed</p>
-                <h3 className="text-base font-black text-slate-900 mt-0.5 font-mono">{past.length}</h3>
+                <h3 className="text-base font-black text-slate-900 mt-0.5 font-mono">
+                  {/* Missed visits and ones still awaiting notes are past, but not completed. */}
+                  {past.filter((a) => a.pastOutcome !== "missed" && a.pastOutcome !== "awaiting_notes").length}
+                </h3>
               </div>
             </div>
             <div className="bg-slate-50/70 rounded-xl p-3.5 border border-slate-150 flex items-center gap-3">
@@ -535,7 +572,7 @@ export default function AppointmentsPage() {
                       {activeDoctor.name.startsWith("Dr.") ? activeDoctor.name : `Dr. ${activeDoctor.name}`}
                     </h2>
                     <p className="text-sm text-slate-500 mt-1">
-                      {getDoctorMeta(activeDoctor.name, activeDoctor.specialty).qualifications.join(", ")} · {activeDoctor.specialty}
+                      {[activeDoctor.qualifications.join(", "), activeDoctor.specialty].filter(Boolean).join(" · ")}
                     </p>
                   </div>
                 </div>

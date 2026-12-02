@@ -1,5 +1,6 @@
 "use client";
 
+import { formatPhone } from "@/lib/utils/format";
 import { useState, useMemo, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
@@ -408,7 +409,7 @@ export default function PrescribePage() {
                       <span className="text-xs text-muted-foreground">{p.age}y · {p.gender} · {p.bloodGroup}</span>
                       {p.abha && <span className="text-[10px] text-herb-green font-semibold">ABHA ✓</span>}
                     </div>
-                    <p className="text-[10px] text-muted-foreground mt-0.5">+91 {p.phone}</p>
+                    <p className="text-[10px] text-muted-foreground mt-0.5">{formatPhone(p.phone)}</p>
                     <p className="text-[10px] text-muted-foreground mt-0.5 truncate">{p.conditions}</p>
                     {p.allergies !== "No known drug allergies" && p.allergies !== "No known allergies" && (
                       <p className="text-[10px] text-amber-700 mt-0.5">⚠ {p.allergies}</p>
@@ -440,7 +441,7 @@ export default function PrescribePage() {
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-bold text-foreground">{patient.name}</p>
                   <p className="text-xs text-muted-foreground">{patient.age}y · {patient.gender} · {patient.bloodGroup}</p>
-                  <p className="text-xs text-muted-foreground">+91 {patient.phone}</p>
+                  <p className="text-xs text-muted-foreground">{formatPhone(patient.phone)}</p>
                   {patient.abha && <p className="text-[10px] text-herb-green mt-0.5">ABHA ✓ · {patient.abha}</p>}
                 </div>
               </div>

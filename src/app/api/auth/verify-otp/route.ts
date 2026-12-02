@@ -7,6 +7,8 @@ import { NextRequest } from "next/server";
 import { withErrorHandler } from "@/backend/middleware/error.middleware";
 import { createClient } from "@/shared/db/supabase.server";
 import { successResponse, errorResponse } from "@/lib/utils/response";
+import { isDevMasterOtp } from "@/shared/auth/dev-otp";
+import { otpMatches } from "@/shared/auth/otp-hash";
 
 async function verifyOtpHandler(req: NextRequest) {
   const { email, otp } = await req.json();
@@ -49,9 +51,8 @@ async function verifyOtpHandler(req: NextRequest) {
     return errorResponse("Too many attempts. Please request a new OTP.", 400);
   }
 
-  // Check OTP match (also allow "123456" in dev mode when no email provider configured)
-  const isDevMode = !process.env.RESEND_API_KEY || process.env.RESEND_API_KEY === "YOUR_RESEND_API_KEY";
-  const isValid = otp === record.otp || (isDevMode && otp === "123456");
+  // The dev master code only works when explicitly enabled outside production.
+  const isValid = otpMatches(email, otp, record.otp) || isDevMasterOtp(otp);
 
   if (!isValid) {
     await supabase

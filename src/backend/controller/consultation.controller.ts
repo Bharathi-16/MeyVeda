@@ -4,9 +4,10 @@ import { requireAuth } from "@/shared/auth/require-auth";
 import { AppError } from "@/shared/api/api-error";
 import { writeAuditLog } from "@/shared/security/audit-log";
 import { getRequestIp, getRequestUserAgent } from "@/shared/security/request-meta";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Internal server error";
+  return publicErrorMessage(error, "Internal server error");
 }
 
 export async function getDetailedConsultationsController(req: NextRequest) {
@@ -17,6 +18,18 @@ export async function getDetailedConsultationsController(req: NextRequest) {
     return NextResponse.json({ success: true, data });
   } catch (error: unknown) {
     console.error("getDetailedConsultationsController error:", error);
+    const statusCode = error instanceof AppError ? error.statusCode : 500;
+    return NextResponse.json({ success: false, error: getErrorMessage(error) }, { status: statusCode });
+  }
+}
+
+export async function getPatientRecordStatsController(req: NextRequest) {
+  try {
+    const authUser = await requireAuth(req);
+    const data = await ConsultationService.getPatientRecordStats(authUser);
+    return NextResponse.json({ success: true, data });
+  } catch (error: unknown) {
+    console.error("getPatientRecordStatsController error:", error);
     const statusCode = error instanceof AppError ? error.statusCode : 500;
     return NextResponse.json({ success: false, error: getErrorMessage(error) }, { status: statusCode });
   }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ProInboxService } from "../service/pro-inbox.service";
 import { requireAuth } from "@/shared/auth/require-auth";
 import { AppError } from "@/shared/api/api-error";
+import { publicErrorMessage } from "@/shared/api/public-error";
 
 export async function getProInboxController(req: NextRequest) {
   try {
@@ -11,7 +12,7 @@ export async function getProInboxController(req: NextRequest) {
   } catch (error: unknown) {
     console.error("getProInboxController error:", error);
     const statusCode = error instanceof AppError ? error.statusCode : 500;
-    const message = error instanceof Error ? error.message : "Internal server error";
+    const message = publicErrorMessage(error, "Internal server error");
     return NextResponse.json({ success: false, error: message }, { status: statusCode });
   }
 }

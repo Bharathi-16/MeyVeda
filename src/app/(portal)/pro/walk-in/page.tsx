@@ -1,5 +1,6 @@
 "use client";
 
+import { formatPhone } from "@/lib/utils/format";
 import { useState, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -205,7 +206,7 @@ export default function WalkInPage() {
                           ? <span className="text-[10px] text-herb-green font-semibold">ABHA ✓</span>
                           : <span className="text-[10px] text-amber-600">No ABHA</span>}
                       </div>
-                      <p className="text-[10px] text-muted-foreground mt-0.5">+91 {p.phone}</p>
+                      <p className="text-[10px] text-muted-foreground mt-0.5">{formatPhone(p.phone)}</p>
                       <p className="text-[10px] text-muted-foreground mt-0.5 truncate">{p.conditions}</p>
                       <div className="flex items-center gap-2 mt-1">
                         <span className="text-[10px] text-muted-foreground">Last visit: <span className="font-medium text-foreground">{p.lastVisit}</span></span>
@@ -295,7 +296,7 @@ export default function WalkInPage() {
                     {selected.abha && <span className="text-[10px] text-herb-green font-semibold">ABHA ✓</span>}
                   </div>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    {selected.age}y · {selected.gender} · {selected.bloodGroup} · +91 {selected.phone}
+                    {selected.age}y · {selected.gender} · {selected.bloodGroup} · {formatPhone(selected.phone)}
                   </p>
                   <p className="text-[10px] text-muted-foreground mt-0.5 truncate">{selected.conditions}</p>
                   {selected.allergySummary !== "No known drug allergies" && selected.allergySummary !== "No known allergies" && (
@@ -500,8 +501,8 @@ export default function WalkInPage() {
                       </h2>
                       <p className="text-sm text-muted-foreground">
                         {mode === "existing"
-                          ? `+91 ${selected?.phone} · ${selected?.gender} · ${selected?.bloodGroup}`
-                          : `+91 ${patient.phone} · ${patient.gender} · ${patient.bloodGroup}`}
+                          ? `${formatPhone(selected?.phone)} · ${selected?.gender} · ${selected?.bloodGroup}`
+                          : `${formatPhone(patient.phone)} · ${patient.gender} · ${patient.bloodGroup}`}
                       </p>
                       {mode === "existing" && selected && (
                         <p className="text-xs text-muted-foreground mt-0.5 truncate">{selected.conditions}</p>

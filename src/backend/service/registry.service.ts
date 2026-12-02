@@ -25,8 +25,17 @@ export class RegistryService {
     ) {
       return [];
     }
-    const members = await FamilyRepository.getFamilyMembers(ownerPatientId);
-    return (members ?? []).map((m: any) => {
+    const members = (await FamilyRepository.getFamilyMembers(ownerPatientId)) ?? [];
+    // A doctor only sees the family members who have booked with them —
+    // never the patient's whole family.
+    const practitionerId = await RegistryRepository.getPractitionerIdFromUserId(
+      await resolveActingPractitionerUserId(authUser),
+    );
+    const booked = await RegistryRepository.getPatientIdsBookedWithPractitioner(
+      practitionerId,
+      members.map((m: any) => m.patient_id),
+    );
+    return members.filter((m: any) => booked.has(m.patient_id)).map((m: any) => {
       let age = 0;
       if (m.date_of_birth) {
         age = new Date().getFullYear() - new Date(m.date_of_birth).getFullYear();

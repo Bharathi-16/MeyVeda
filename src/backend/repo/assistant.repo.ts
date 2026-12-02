@@ -48,8 +48,10 @@ export class AssistantRepository {
         specializations,
         user:users!practitioners_user_id_fkey ( email )
       `)
-      .eq("verification_status", "verified")
-      .or(`full_name.ilike.%${trimmed}%`)
+      // Same rule as the email match below: any doctor not rejected. The doctor
+      // still approves the assistant before any access is granted.
+      .or("verification_status.is.null,verification_status.neq.rejected")
+      .ilike("full_name", `%${trimmed}%`)
       .limit(10);
 
     if (error) {
@@ -70,7 +72,7 @@ export class AssistantRepository {
       .from("users")
       .select(`
         email,
-        practitioner:practitioners!practitioners_user_id_fkey ( id, full_name, specializations )
+        practitioner:practitioners!practitioners_user_id_fkey ( id, full_name, specializations, verification_status )
       `)
       .ilike("email", `%${trimmed}%`)
       .eq("role", "practitioner")
@@ -80,6 +82,7 @@ export class AssistantRepository {
       for (const row of byEmail) {
         const prac = Array.isArray(row.practitioner) ? row.practitioner[0] : row.practitioner;
         if (!prac) continue;
+        if (prac.verification_status === "rejected") continue;
         if (results.some((r) => r.id === prac.id)) continue;
         results.push({
           id: prac.id,
@@ -184,6 +187,25 @@ export class AssistantRepository {
     if (!data) return null;
 
     return this.mapRow(data);
+  }
+
+  /**
+   * Whether the assistant has filled the fields their profile requires (date of birth, gender, blood group — the
+   * same set the create-profile form and the header completion indicator use). Fails open: if it cannot be
+   * checked, the assistant is not blocked from the dashboard.
+   */
+  static async isProfileComplete(userId: string): Promise<boolean> {
+    const supabase: any = createClient();
+    const { data, error } = await supabase
+      .from("assistants")
+      .select("date_of_birth, gender, blood_group")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error) {
+      console.error("[AssistantRepository] isProfileComplete error:", error.message);
+      return true;
+    }
+    return Boolean(data?.date_of_birth && data?.gender && data?.blood_group);
   }
 
   static async getLinkedDoctorName(practitionerId: string): Promise<string | null> {

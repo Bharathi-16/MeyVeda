@@ -37,7 +37,8 @@ export async function getSlots(req: NextRequest) {
   const { data, error } = await query;
 
   if (error) {
-    return errorResponse(error.message, 500);
+    console.error("[slots] fetch failed:", error.message);
+    return errorResponse("Unable to load slots. Please try again.", 500);
   }
 
   return NextResponse.json({ slots: data });
@@ -90,7 +91,8 @@ export async function createSlots(req: NextRequest) {
   const { data, error } = await supabase.from("slots").insert(scopedSlots).select();
 
   if (error) {
-    return NextResponse.json({ error: error.message, details: error }, { status: 500 });
+    console.error("[slots] insert failed:", error.message);
+    return NextResponse.json({ success: false, error: "Unable to save slots. Please try again." }, { status: 500 });
   }
 
   return NextResponse.json({ success: true, message: "Slots inserted successfully", inserted: data });

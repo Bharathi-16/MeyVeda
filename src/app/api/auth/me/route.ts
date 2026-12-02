@@ -7,6 +7,7 @@ import { getAuthFromRequest } from "@/backend/middleware/auth.middleware";
 import { createClient } from "@/shared/db/supabase.server";
 import { successResponse, errorResponse } from "@/lib/utils/response";
 import { withErrorHandler } from "@/backend/middleware/error.middleware";
+import { getAbhaLink } from "@/shared/auth/abha-link";
 
 // Quick-onboarding seeds these sentinel values to satisfy the patients table's
 // NOT NULL constraints before Profile → Create Profile is completed. Neither
@@ -44,7 +45,7 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   } else if (auth.role === "assistant") {
     const { data: assistant } = await supabase
       .from("assistants")
-      .select("full_name, status, rejection_reason, practitioner:practitioners ( full_name )")
+      .select("full_name, status, rejection_reason, practitioner:practitioners ( id, full_name )")
       .eq("user_id", auth.id)
       .maybeSingle();
     if (assistant) {
@@ -56,6 +57,8 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
         assistantStatus: assistant.status,
         assistantRejectionReason: assistant.rejection_reason,
         linkedDoctorName: practitioner?.full_name,
+        // Only an approved assistant acts on the doctor's practice.
+        practitionerId: assistant.status === "approved" ? practitioner?.id : undefined,
       };
     }
   } else if (auth.role === "patient") {
@@ -88,11 +91,16 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
     }
   }
 
+  const abha = await getAbhaLink(supabase, auth.id);
+  const isAdmin = auth.role === "admin" || auth.role === "super_admin";
+  const fallbackName = isAdmin ? (auth.role === "super_admin" ? "Super Admin" : "Admin") : auth.name;
+
   return successResponse({
     user: {
       ...auth,
       ...extraProfile,
-      name: realName !== "Unknown" ? realName : auth.name,
+      ...abha,
+      name: realName && realName !== "Unknown" ? realName : fallbackName,
     }
   });
 });

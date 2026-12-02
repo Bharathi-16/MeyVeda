@@ -1,6 +1,7 @@
+import { SITE_NAME, SITE_SHORT_CODE } from "@/shared/config/site";
 import "server-only";
 
-import { randomUUID } from "crypto";
+import { randomUUID, createHmac } from "crypto";
 import { z } from "zod";
 
 import {
@@ -10,11 +11,22 @@ import {
   type AppointmentVideoStatus,
 } from "../repo/appointments.repo";
 import { EmailService } from "./email.service";
+import { NotificationRepository } from "../repo/notification.repo";
+import { AppointmentAttendanceRepository } from "../repo/appointment-attendance.repo";
 
 import type { AuthUser } from "@/shared/auth/auth.types";
 import { resolveActingPractitionerUserId } from "@/shared/auth/resolve-practitioner-context";
 import { AppError } from "@/shared/api/api-error";
 import { resolveActiveFeeRupees } from "@/lib/fee";
+import { getAppointmentCutoffMs, isAppointmentPastCutoff } from "@/shared/appointments/missed-cutoff";
+import {
+  classifyAppointment,
+  isArrivedClinicPatient,
+  isMissableStatus,
+  type ClinicCloseReason,
+  type MissedBy,
+} from "@/shared/appointments/attendance";
+import { InAppNotifications } from "./in-app-notification.service";
 
 /* -------------------------------------------------------------------------- */
 /*                                   Types                                    */
@@ -38,12 +50,22 @@ export type AppointmentRow = {
   consultationId?: string;
   initials: string;
   specialty: string;
+  /** The doctor's real degrees, e.g. ["BAMS"]. */
+  qualifications?: string[];
   date: string;
   dateRaw: string;
   timeRaw: string;
   mode: AppointmentMode;
   status: "upcoming" | "past" | "cancelled";
-  pastOutcome?: "completed" | "missed";
+  pastOutcome?: "completed" | "missed" | "awaiting_notes";
+  /** For a missed appointment: who didn't show up. */
+  missedBy?: MissedBy;
+  /** Missed in-clinic visit where the patient had arrived but left before being seen. */
+  patientLeft?: boolean;
+  /** Both sides have joined and the consultation is happening right now. */
+  inSession?: boolean;
+  /** In-clinic: the patient has been marked arrived and is waiting for the doctor. */
+  arrived?: boolean;
   fee: string;
   duration?: string;
   rating?: number;
@@ -51,6 +73,14 @@ export type AppointmentRow = {
   reason?: string;
   refunded?: boolean;
   reminder: boolean;
+  /** e.g. "7:00 PM" — when this slot's grace window (duration + buffer) ends, for upcoming appointments only. */
+  expiresAtLabel?: string;
+  /** Who the appointment is for — the account owner or one of their family members. */
+  bookedFor?: {
+    name: string;
+    isFamilyMember: boolean;
+    relationship?: string;
+  };
 };
 
 export type JitsiVideoSession = {
@@ -63,6 +93,12 @@ export type JitsiVideoSession = {
   scheduledDate: string;
   scheduledTime: string;
   videoStatus: AppointmentVideoStatus;
+  jwt?: string;
+
+  /** The name/specialty of the *other* participant, for waiting-room display. */
+  otherPartyName: string;
+  otherPartyInitials: string;
+  otherPartySpecialty?: string;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -79,6 +115,20 @@ export const createAppointmentSchema = z.object({
     .optional(),
 
   mode: z.enum(["video", "clinic"]),
+});
+
+export const createFollowUpAppointmentSchema = z.object({
+  patientId: z.string().uuid("Invalid patient ID format"),
+
+  slotId: z.string().uuid("Invalid slot ID format"),
+
+  mode: z.enum(["video", "clinic"]),
+
+  reasonForVisit: z
+    .string()
+    .trim()
+    .max(1000, "Reason description is too long")
+    .optional(),
 });
 
 export const cancelAppointmentSchema = z.object({
@@ -112,6 +162,10 @@ export const videoAppointmentIdParamSchema = z.object({
     .uuid("Invalid video appointment ID format"),
 });
 
+export const closeClinicAppointmentSchema = z.object({
+  reason: z.enum(["doctor_unavailable", "patient_left"]),
+});
+
 export const updateVideoStatusSchema = z.object({
   status: z.enum([
     "waiting",
@@ -127,6 +181,10 @@ export type CreateAppointmentInput = z.infer<
 
 export type CancelAppointmentInput = z.infer<
   typeof cancelAppointmentSchema
+>;
+
+export type CreateFollowUpAppointmentInput = z.infer<
+  typeof createFollowUpAppointmentSchema
 >;
 
 export type UpdateVideoStatusInput = z.infer<
@@ -181,7 +239,142 @@ function getAuthUserDisplayName(authUser: AuthUser): string {
     return "Practitioner";
   }
 
-  return "MeyVeda User";
+  return `${SITE_NAME} User`;
+}
+
+function initialsFrom(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0))
+    .join("")
+    .slice(0, 2)
+    .toUpperCase() || SITE_SHORT_CODE;
+}
+
+/**
+ * Resolve the display name/specialty/initials of the *other* participant
+ * on a video appointment, for whichever side (patient or practitioner)
+ * is currently requesting the session.
+ */
+function resolveOtherParty(
+  appointment: AppointmentVideoRow,
+  requestingRole: "patient" | "practitioner" | "admin",
+): {
+  name: string;
+  initials: string;
+  specialty?: string;
+} {
+  if (requestingRole === "practitioner") {
+    const patient = getFirst(appointment.patient);
+    const name = patient?.full_name?.trim() || "Patient";
+
+    return { name, initials: initialsFrom(name) };
+  }
+
+  const practitioner = getFirst(appointment.practitioner);
+  const name = practitioner?.full_name?.trim() || "Your Practitioner";
+
+  const specialty = [
+    ...(practitioner?.specializations ?? []),
+    ...(practitioner?.disciplines ?? []),
+  ][0];
+
+  return { name, initials: initialsFrom(name), specialty };
+}
+
+/**
+ * How early either side may join the video room, relative to the
+ * scheduled start time.
+ */
+const JOIN_WINDOW_MINUTES_BEFORE = 15;
+
+function assertWithinJoinWindow(
+  appointment: AppointmentVideoRow,
+): void {
+  // Once the call has actually started, always allow rejoining
+  // regardless of the clock (network drops, tab refreshes, etc.).
+  if (
+    appointment.video_status === "in_progress" ||
+    appointment.video_status === "waiting"
+  ) {
+    return;
+  }
+
+  const scheduledStart = new Date(
+    `${appointment.scheduled_date}T${appointment.scheduled_time || "00:00:00"}`,
+  ).getTime();
+
+  if (Number.isNaN(scheduledStart)) {
+    return;
+  }
+
+  const earliestJoin =
+    scheduledStart - JOIN_WINDOW_MINUTES_BEFORE * 60_000;
+
+  if (Date.now() < earliestJoin) {
+    throw new AppError(
+      `This video consultation opens ${JOIN_WINDOW_MINUTES_BEFORE} minutes before the scheduled time`,
+      403,
+    );
+  }
+}
+
+/**
+ * Sign a Jitsi-compatible JWT (HS256) when self-hosted-Jitsi credentials
+ * are configured. Returns undefined for the default public meet.jit.si
+ * setup, which has no JWT auth to satisfy.
+ */
+function signJitsiJwt(params: {
+  appId: string;
+  appSecret: string;
+  roomName: string;
+  userId: string;
+  displayName: string;
+  email?: string;
+  isModerator: boolean;
+}): string {
+  const base64url = (input: Buffer | string): string =>
+    Buffer.from(input)
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+
+  const header = { alg: "HS256", typ: "JWT" };
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+
+  const payload = {
+    aud: "jitsi",
+    iss: params.appId,
+    sub: params.appId,
+    room: params.roomName,
+    iat: nowSeconds,
+    nbf: nowSeconds - 10,
+    // Valid for 4 hours — comfortably covers a consultation plus buffer.
+    exp: nowSeconds + 4 * 60 * 60,
+    context: {
+      user: {
+        id: params.userId,
+        name: params.displayName,
+        email: params.email || "",
+        moderator: params.isModerator,
+      },
+    },
+  };
+
+  const encodedHeader = base64url(JSON.stringify(header));
+  const encodedPayload = base64url(JSON.stringify(payload));
+  const signingInput = `${encodedHeader}.${encodedPayload}`;
+
+  const signature = base64url(
+    createHmac("sha256", params.appSecret)
+      .update(signingInput)
+      .digest(),
+  );
+
+  return `${signingInput}.${signature}`;
 }
 
 function normalizeJitsiDomain(domain?: string): string {
@@ -250,6 +443,7 @@ export class AppointmentsService {
     authUser: AuthUser,
   ): Promise<AppointmentRow[]> {
     let rawData: AppointmentDbRow[] = [];
+    let ownerPatientId: string | undefined;
 
     if (isPatientRole(authUser)) {
       const patientId =
@@ -260,6 +454,7 @@ export class AppointmentsService {
       if (!patientId) {
         return [];
       }
+      ownerPatientId = patientId;
 
       rawData =
         await AppointmentsRepository.getAppointmentsForPatient(
@@ -286,7 +481,7 @@ export class AppointmentsService {
       return [];
     }
 
-    return this.mapDbRowsToUI(rawData);
+    return this.mapDbRowsToUI(rawData, ownerPatientId);
   }
 
   /**
@@ -339,6 +534,7 @@ export class AppointmentsService {
         emailDetails.patientEmail,
         {
           patientName: emailDetails.patientName,
+          familyMemberName: emailDetails.familyMemberName,
           practitionerName: emailDetails.practitionerName,
           date: formatDisplayDate(emailDetails.scheduledDate),
           time: formatTime(emailDetails.scheduledTime),
@@ -348,9 +544,96 @@ export class AppointmentsService {
       );
     }
 
+    // Same news on the Notifications page, for the patient and the doctor.
+    await InAppNotifications.appointmentBooked(appointment.id);
+
     return {
       id: appointment.id,
     };
+  }
+
+  /**
+   * A practitioner books a follow-up appointment on behalf of a specific
+   * patient they're currently treating (e.g. "fix a follow-up slot" from
+   * the patient consult screen). Unlike createAppointment, the patient is
+   * supplied explicitly rather than resolved from the caller's own auth.
+   */
+  static async createFollowUpAppointment(
+    authUser: AuthUser,
+    patientId: string,
+    slotId: string,
+    mode: AppointmentMode,
+    reasonForVisit?: string,
+  ): Promise<{ id: string }> {
+    if (!isPractitionerRole(authUser) && !isAdminRole(authUser)) {
+      throw new AppError(
+        "Only a practitioner can schedule a follow-up appointment",
+        403,
+      );
+    }
+
+    const patientExists =
+      await AppointmentsRepository.patientExists(patientId);
+
+    if (!patientExists) {
+      throw new AppError("Patient not found", 404);
+    }
+
+    if (!isAdminRole(authUser)) {
+      const practitionerId =
+        await AppointmentsRepository.getPractitionerIdFromUserId(
+          await resolveActingPractitionerUserId(authUser),
+        );
+
+      const slotPractitionerId =
+        await AppointmentsRepository.getSlotPractitionerId(
+          slotId,
+        );
+
+      if (
+        !practitionerId ||
+        !slotPractitionerId ||
+        slotPractitionerId !== practitionerId
+      ) {
+        throw new AppError(
+          "You can only book follow-up slots from your own availability",
+          403,
+        );
+      }
+    }
+
+    const appointment =
+      await AppointmentsRepository.createAppointment(
+        patientId,
+        slotId,
+        mode,
+        reasonForVisit,
+      );
+
+    const emailDetails =
+      await AppointmentsRepository.getAppointmentEmailDetails(
+        appointment.id,
+      );
+
+    if (emailDetails) {
+      await EmailService.sendAppointmentBooked(
+        emailDetails.patientEmail,
+        {
+          patientName: emailDetails.patientName,
+          familyMemberName: emailDetails.familyMemberName,
+          practitionerName: emailDetails.practitionerName,
+          date: formatDisplayDate(emailDetails.scheduledDate),
+          time: formatTime(emailDetails.scheduledTime),
+          mode: emailDetails.mode === "clinic" ? "clinic" : "video",
+          fee: formatFee(emailDetails.feePaise),
+        },
+      );
+    }
+
+    // Same news on the Notifications page, for the patient and the doctor.
+    await InAppNotifications.appointmentBooked(appointment.id);
+
+    return { id: appointment.id };
   }
 
   /**
@@ -403,7 +686,10 @@ export class AppointmentsService {
 
       authorized =
         Boolean(patientId) &&
-        appointment.patient_id === patientId;
+        (await AppointmentsRepository.isOwnOrFamilyPatient(
+          patientId as string,
+          appointment.patient_id,
+        ));
     } else if (isPractitionerRole(authUser)) {
       const practitionerId =
         await AppointmentsRepository.getPractitionerIdFromUserId(
@@ -455,6 +741,7 @@ export class AppointmentsService {
           emailDetails.patientEmail,
           {
             patientName: emailDetails.patientName,
+            familyMemberName: emailDetails.familyMemberName,
             practitionerName: emailDetails.practitionerName,
             date: formatDisplayDate(emailDetails.scheduledDate),
             time: formatTime(emailDetails.scheduledTime),
@@ -467,6 +754,127 @@ export class AppointmentsService {
           err,
         );
       }
+    }
+
+    // Mirror of the cancellation email on the patient's Notifications page.
+    await InAppNotifications.appointmentCancelled(appointmentId, reason);
+  }
+
+  /**
+   * The practitioner's side (doctor or assistant) marks an in-clinic
+   * patient as arrived, so they are no longer missed at the slot cutoff
+   * while waiting for the doctor.
+   */
+  static async markClinicArrived(
+    authUser: AuthUser,
+    appointmentId: string,
+  ): Promise<void> {
+    if (!isPractitionerRole(authUser)) {
+      throw new AppError(
+        "Only the practitioner's team can mark a patient as arrived",
+        403,
+      );
+    }
+
+    const practitionerId =
+      await AppointmentsRepository.getPractitionerIdFromUserId(
+        await resolveActingPractitionerUserId(authUser),
+      );
+
+    if (!practitionerId) {
+      throw new AppError("Practitioner profile not found", 404);
+    }
+
+    const marked =
+      await AppointmentAttendanceRepository.markClinicArrived(
+        appointmentId,
+        practitionerId,
+      );
+
+    if (!marked) {
+      throw new AppError(
+        "This patient can't be marked arrived — only today's in-clinic appointments that are still waiting can be",
+        409,
+      );
+    }
+  }
+
+  /**
+   * The practitioner's side closes an arrived in-clinic appointment that
+   * won't be seen today — the doctor isn't available, or the patient left.
+   */
+  static async closeArrivedClinicAppointment(
+    authUser: AuthUser,
+    appointmentId: string,
+    reason: ClinicCloseReason,
+  ): Promise<void> {
+    if (!isPractitionerRole(authUser)) {
+      throw new AppError(
+        "Only the practitioner's team can close an appointment",
+        403,
+      );
+    }
+
+    const practitionerId =
+      await AppointmentsRepository.getPractitionerIdFromUserId(
+        await resolveActingPractitionerUserId(authUser),
+      );
+
+    if (!practitionerId) {
+      throw new AppError("Practitioner profile not found", 404);
+    }
+
+    const closed =
+      await AppointmentAttendanceRepository.closeArrivedClinicAppointment(
+        appointmentId,
+        practitionerId,
+        reason,
+      );
+
+    if (!closed) {
+      throw new AppError(
+        "This appointment can't be closed — only in-clinic appointments with an arrived patient can be",
+        409,
+      );
+    }
+  }
+
+  /**
+   * The practitioner starts an in-clinic consultation from their queue. The
+   * patient is physically present, so both sides are in: the appointment
+   * moves to in_session and can no longer be marked missed.
+   */
+  static async startClinicConsult(
+    authUser: AuthUser,
+    appointmentId: string,
+  ): Promise<void> {
+    if (!isPractitionerRole(authUser)) {
+      throw new AppError(
+        "Only the practitioner can start a consultation",
+        403,
+      );
+    }
+
+    const practitionerId =
+      await AppointmentsRepository.getPractitionerIdFromUserId(
+        await resolveActingPractitionerUserId(authUser),
+      );
+
+    if (!practitionerId) {
+      throw new AppError("Practitioner profile not found", 404);
+    }
+
+    const started =
+      await AppointmentAttendanceRepository.startClinicConsult(
+        appointmentId,
+        practitionerId,
+      );
+
+    if (!started) {
+      throw new AppError(
+        "This clinic appointment can't be started — it may have been missed, cancelled or already completed",
+        409,
+      );
     }
   }
 
@@ -520,7 +928,10 @@ export class AppointmentsService {
 
       if (
         !patientId ||
-        appointment.patient_id !== patientId
+        !(await AppointmentsRepository.isOwnOrFamilyPatient(
+          patientId,
+          appointment.patient_id,
+        ))
       ) {
         throw new AppError(
           "You are not authorized to access this video consultation",
@@ -583,6 +994,38 @@ export class AppointmentsService {
       );
     }
 
+    // The slot's grace window is over and the two sides were never in the
+    // consultation together: it's missed, not joinable. (Once both have
+    // joined — in_session — the clock no longer matters.)
+    if (
+      isMissableStatus(appointment.status) &&
+      isAppointmentPastCutoff(
+        appointment.scheduled_date,
+        appointment.scheduled_time,
+        getFirst(appointment.practitioner)?.slot_duration_min,
+        getFirst(appointment.practitioner)?.buffer_min,
+      )
+    ) {
+      await AppointmentAttendanceRepository.markMissed(appointment);
+
+      throw new AppError(
+        "This appointment was missed — its time slot has ended",
+        409,
+      );
+    }
+
+    assertWithinJoinWindow(appointment);
+
+    const requestingRole = isAdminRole(authUser)
+      ? "admin"
+      : isPatientRole(authUser)
+        ? "patient"
+        : "practitioner";
+
+    const isFirstArrival =
+      !appointment.video_room_name ||
+      appointment.video_status === "not_started";
+
     if (!appointment.video_room_name) {
       const generatedRoomName = [
         "meyveda",
@@ -611,6 +1054,60 @@ export class AppointmentsService {
       );
     }
 
+    // Record who has shown up. The first arrival checks the slot in; both
+    // arriving puts it in session, after which it can never be marked missed.
+    if (requestingRole !== "admin") {
+      await AppointmentAttendanceRepository.recordVideoArrival(
+        appointment.id,
+        requestingRole,
+      );
+    }
+
+    const otherParty = resolveOtherParty(
+      appointment,
+      requestingRole,
+    );
+
+    const displayName = getAuthUserDisplayName(authUser);
+
+    // Let the practitioner know their patient has just shown up, so they
+    // don't have to keep the dashboard open to notice.
+    if (isFirstArrival && requestingRole === "patient") {
+      const practitioner = getFirst(appointment.practitioner);
+
+      if (practitioner?.user_id) {
+        await NotificationRepository.notifyPatientWaitingForVideo({
+          practitionerUserId: practitioner.user_id,
+          patientName:
+            getFirst(appointment.patient)?.full_name?.trim() ||
+            displayName,
+          appointmentId: appointment.id,
+        }).catch((notifyError) => {
+          console.error(
+            "[AppointmentsService] Unable to notify practitioner of waiting patient:",
+            notifyError,
+          );
+        });
+      }
+    }
+
+    const jitsiAppId = process.env.JITSI_JWT_APP_ID;
+    const jitsiAppSecret = process.env.JITSI_JWT_APP_SECRET;
+
+    const jwt =
+      jitsiAppId && jitsiAppSecret
+        ? signJitsiJwt({
+          appId: jitsiAppId,
+          appSecret: jitsiAppSecret,
+          roomName: appointment.video_room_name,
+          userId: authUser.id,
+          displayName,
+          isModerator:
+            requestingRole === "practitioner" ||
+            requestingRole === "admin",
+        })
+        : undefined;
+
     return {
       appointmentId: appointment.id,
       provider: "jitsi",
@@ -618,11 +1115,15 @@ export class AppointmentsService {
         process.env.JITSI_DOMAIN,
       ),
       roomName: appointment.video_room_name,
-      displayName: getAuthUserDisplayName(authUser),
+      displayName,
       participantRole: getRole(authUser),
       scheduledDate: appointment.scheduled_date,
       scheduledTime: appointment.scheduled_time,
       videoStatus: appointment.video_status,
+      jwt,
+      otherPartyName: otherParty.name,
+      otherPartyInitials: otherParty.initials,
+      otherPartySpecialty: otherParty.specialty,
     };
   }
 
@@ -662,6 +1163,25 @@ export class AppointmentsService {
         "Only the practitioner can start, end, or cancel this video consultation",
         403,
       );
+    }
+
+    // The doctor leaving (or refreshing) before the patient ever joined must
+    // not close the room — otherwise the patient could never get in and the
+    // slot would be wrongly counted as a patient no-show. Keep it open;
+    // the missed cutoff still applies if nobody comes back.
+    if (
+      videoStatus === "ended" &&
+      isMissableStatus(appointment.status) &&
+      !appointment.patient_joined_at
+    ) {
+      return {
+        success: true,
+        appointmentId: appointment.id,
+        videoStatus: appointment.video_status,
+        sessionStartedAt: appointment.session_started_at,
+        sessionEndedAt: appointment.session_ended_at,
+        durationMin: appointment.duration_min,
+      };
     }
 
     this.assertVideoStatusTransition(
@@ -727,6 +1247,7 @@ export class AppointmentsService {
 
   private static mapDbRowsToUI(
     rawData: AppointmentDbRow[],
+    ownerPatientId?: string,
   ): AppointmentRow[] {
     return rawData.map((row) => {
       const practitioner = getFirst(row.practitioner);
@@ -758,8 +1279,7 @@ export class AppointmentsService {
       )}`;
 
       const appointmentDate = new Date(
-        `${row.scheduled_date}T${
-          row.scheduled_time || "00:00:00"
+        `${row.scheduled_date}T${row.scheduled_time || "00:00:00"
         }`,
       );
 
@@ -772,44 +1292,49 @@ export class AppointmentsService {
       const dateText = isToday
         ? `Today, ${formatTime(row.scheduled_time)}`
         : `${appointmentDate.toLocaleDateString(
-            "en-IN",
-            {
-              day: "numeric",
-              month: "short",
-              year: "numeric",
-            },
-          )} · ${formatTime(row.scheduled_time)}`;
+          "en-IN",
+          {
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+          },
+        )} · ${formatTime(row.scheduled_time)}`;
 
-      let uiStatus:
-        | "upcoming"
-        | "past"
-        | "cancelled" = "upcoming";
-      let pastOutcome:
-        | "completed"
-        | "missed"
-        | undefined;
+      // "Missed" is derived from the scheduled window (start + the
+      // practitioner's own slot duration + buffer — the same dynamic cutoff
+      // the doctor's queue and the notifications sweep use), not just the
+      // start time, so a slot in progress never flashes as missed. Deriving
+      // it from immutable stored fields (date/time/practitioner settings/
+      // status) instead of a separate write keeps it stable across refreshes
+      // even before the async no_show job runs.
+      // Only an appointment the two sides were never in together can be
+      // missed — an in-session one stays live however long it runs.
+      // An in-clinic patient already marked arrived waits for the doctor
+      // instead: they stay "Arrived" here until a sweep (doctor's queue /
+      // notifications) or staff close the appointment (see isPastMissedDeadline).
+      // Same rule as the doctor's Patient Search (see classifyAppointment).
+      const classified = classifyAppointment(row, {
+        slotDurationMin: practitioner?.slot_duration_min,
+        bufferMin: practitioner?.buffer_min,
+      });
+      const arrived = isArrivedClinicPatient(row);
+      const uiStatus = classified.phase;
+      const { pastOutcome, missedBy, patientLeft } = classified;
 
-      // "Missed" is derived from the scheduled window (start + duration),
-      // not just the start time, so a slot in progress never flashes as
-      // missed. Deriving it from immutable stored fields (date/time/
-      // duration/status) instead of a separate write keeps it stable
-      // across refreshes even before the async no_show job runs.
-      const scheduledEndTime =
-        appointmentDate.getTime() +
-        (row.duration_min ?? 30) * 60_000;
+      const inSession = uiStatus === "upcoming" && row.status === "in_session";
+      const hasArrived = uiStatus === "upcoming" && arrived;
 
-      if (row.status === "cancelled") {
-        uiStatus = "cancelled";
-      } else if (row.status === "completed") {
-        uiStatus = "past";
-        pastOutcome = "completed";
-      } else if (
-        row.status === "no_show" ||
-        scheduledEndTime < Date.now()
-      ) {
-        uiStatus = "past";
-        pastOutcome = "missed";
-      }
+      const expiresAtLabel =
+        uiStatus === "upcoming" && !inSession && !hasArrived
+          ? new Date(
+            getAppointmentCutoffMs(
+              row.scheduled_date,
+              row.scheduled_time,
+              practitioner?.slot_duration_min,
+              practitioner?.buffer_min
+            )
+          ).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })
+          : undefined;
 
       const consultation = getFirst(
         row.consultation,
@@ -830,12 +1355,17 @@ export class AppointmentsService {
         initials,
         specialty:
           specialties.join(" · ") || "AYUSH",
+        qualifications: practitioner?.qualifications ?? [],
         date: dateText,
         dateRaw: row.scheduled_date,
         timeRaw: row.scheduled_time || "00:00:00",
         mode,
         status: uiStatus,
         pastOutcome,
+        missedBy,
+        patientLeft,
+        inSession,
+        arrived: hasArrived,
         fee,
         duration: row.duration_min
           ? `${row.duration_min} min`
@@ -847,7 +1377,28 @@ export class AppointmentsService {
           row.cancellation_reason ?? undefined,
         refunded: row.status === "cancelled",
         reminder: false,
+        expiresAtLabel,
+        bookedFor: resolveBookedFor(row, ownerPatientId),
       };
     });
   }
+}
+
+/** Account owner vs family member the appointment was booked for. */
+function resolveBookedFor(row: AppointmentDbRow, ownerPatientId?: string): AppointmentRow["bookedFor"] {
+  const familyMember = getFirst(row.family_member);
+  const patient = getFirst(row.patient);
+  // Some family appointments (e.g. a follow-up the doctor fixed) carry only
+  // the member's own patient_id, so a patient_id other than the owner's also
+  // marks a family booking.
+  const isOtherPatient = Boolean(ownerPatientId && row.patient_id && row.patient_id !== ownerPatientId);
+  if ((row.family_member_id && familyMember) || isOtherPatient) {
+    return {
+      name: familyMember?.full_name?.trim() || patient?.full_name?.trim() || "Family member",
+      isFamilyMember: true,
+      relationship: familyMember?.relationship ?? undefined,
+    };
+  }
+  if (!patient?.full_name) return undefined;
+  return { name: patient.full_name.trim(), isFamilyMember: false };
 }

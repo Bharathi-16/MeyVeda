@@ -1,5 +1,6 @@
 "use client";
 
+import { formatPhone } from "@/lib/utils/format";
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useAuth } from "@/contexts/auth-context";
@@ -20,7 +21,7 @@ export default function PrescriptionPage() {
   const { user } = useAuth();
   const patientName = user?.name ?? "Patient";
   const patientInitials = patientName.split(" ").map((w: string) => w[0]).join("").slice(0, 2).toUpperCase();
-  const abhaId = user?.abhaLinked ? `${user.phone?.slice(-4) ?? ""}@abha` : null;
+  const abhaId = user?.abhaAddress ?? null;
 
   const { data: rawPrescriptions, loading } = usePatientPrescriptions(user?.id);
   const prescriptions = rawPrescriptions ?? [];
@@ -106,7 +107,7 @@ export default function PrescriptionPage() {
         </div>
         <div className="flex-1">
           <p className="text-sm font-semibold text-foreground">{patientName}</p>
-          <p className="text-xs text-muted-foreground">+91 {user?.phone ?? "—"}</p>
+          <p className="text-xs text-muted-foreground">{formatPhone(user?.phone)}</p>
         </div>
         {abhaId ? (
           <span className="text-[10px] bg-herb-green/10 text-herb-green font-semibold px-2.5 py-1 rounded-full border border-herb-green/20">ABHA Linked ✓</span>

@@ -1,5 +1,6 @@
 "use client";
 
+import { SITE_NAME } from "@/shared/config/site";
 import {
   useEffect,
   useState,
@@ -25,6 +26,9 @@ interface LoginUserResponse {
   email?: string | null;
   abhaLinked?: boolean;
   abha_linked?: boolean;
+  abhaAddress?: string;
+  assistantStatus?: "pending" | "approved" | "rejected" | "suspended";
+  linkedDoctorName?: string;
 }
 
 interface LoginApiResponse {
@@ -96,7 +100,13 @@ function getDestination(role: UserRole): string {
   if (role === "admin" || role === "super_admin") {
     return "/admin/dashboard";
   }
-  return role === "practitioner" || role === "assistant" ? "/pro" : "/";
+  const home = role === "practitioner" || role === "assistant" ? "/pro" : "/";
+  // Return to the page that sent the user here (e.g. a course link from an email), when it belongs to their area.
+  const next = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("next");
+  if (next && /^\/(?!\/)[^\s\\]*$/.test(next) && !next.startsWith("/login") && (home === "/pro" ? next.startsWith("/pro") : !next.startsWith("/pro") && !next.startsWith("/admin"))) {
+    return next;
+  }
+  return home;
 }
 
 export default function LoginPage() {
@@ -219,6 +229,12 @@ export default function LoginPage() {
     return () => clearInterval(interval);
   }, []);
 
+  // Coming from "Create account" with an email that already has an account: pre-fill it.
+  useEffect(() => {
+    const fromLink = new URLSearchParams(window.location.search).get("email")?.trim().toLowerCase();
+    if (fromLink && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromLink)) setEmail(fromLink);
+  }, []);
+
   // Redirect users who are already logged in.
   useEffect(() => {
     if (authLoading || !user) {
@@ -265,6 +281,7 @@ export default function LoginPage() {
         body: JSON.stringify({
           email: normalizedEmail,
           role: authenticatedRole,
+          intent: "login",
         }),
       });
 
@@ -453,6 +470,9 @@ export default function LoginPage() {
           dbUser.abhaLinked ??
           dbUser.abha_linked ??
           false,
+        abhaAddress: dbUser.abhaAddress,
+        assistantStatus: dbUser.assistantStatus,
+        linkedDoctorName: dbUser.linkedDoctorName,
         email: dbUser.email ?? normalizedEmail,
       });
 
@@ -534,7 +554,7 @@ export default function LoginPage() {
             </div>
 
             <span className="text-lg font-semibold tracking-tight text-white">
-              MeyVeda
+              {SITE_NAME}
             </span>
 
             <div className="grid">
@@ -607,7 +627,7 @@ export default function LoginPage() {
         </div>
 
         <p className="text-xs text-white/20">
-          ©️ 2026 MeyVeda · Trivine Tech Solutions
+          ©️ 2026 {SITE_NAME} · Trivine Tech Solutions
         </p>
       </div>
 
@@ -622,7 +642,7 @@ export default function LoginPage() {
             </div>
 
             <span className="font-semibold text-foreground">
-              MeyVeda
+              {SITE_NAME}
             </span>
           </div>
 
@@ -631,7 +651,7 @@ export default function LoginPage() {
           </h2>
 
           <p className="mt-1 text-sm text-muted-foreground">
-            Access your MeyVeda account
+            Access your {SITE_NAME} account
           </p>
 
           <form
@@ -796,6 +816,9 @@ export default function LoginPage() {
 
           <button
             type="button"
+            onClick={() =>
+              setError("Sign-in with a mobile OTP isn't available yet. Please use your email address.")
+            }
             className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border border-border py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-muted"
           >
             <svg
@@ -827,7 +850,7 @@ export default function LoginPage() {
           </button>
 
           <p className="mt-6 text-center text-xs text-muted-foreground">
-            New to MeyVeda?{" "}
+            New to {SITE_NAME}?{" "}
             <a
               href="/onboarding"
               className="font-semibold text-herb-green hover:underline"

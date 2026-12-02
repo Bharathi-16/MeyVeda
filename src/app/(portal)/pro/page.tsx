@@ -22,11 +22,14 @@ import {
 import { HPRBadge } from "@/components/Badges";
 import { useAuth } from "@/contexts/auth-context";
 import { usePractitionerUpcomingCalls } from "@/hooks/use-consultations";
-import { usePractitioner } from "@/hooks/use-discover";
+import { useActingPractitionerKey, usePractitioner } from "@/hooks/use-discover";
 import { useQuery } from "@/hooks/useQuery";
 import { cn } from "@/lib/utils";
 import type { QueuePatient, QueueStatus } from "@/lib/types";
 import { apiClient } from "@/shared/api/api-client";
+import { MISSED_BY_LABEL_FOR_DOCTOR, type ClinicCloseReason } from "@/shared/appointments/attendance";
+import { useAvailabilityState } from "@/hooks/use-availability";
+import { AcceptingBookingsSwitch } from "@/components/availability/AvailabilityDialogs";
 
 type PractitionerUpcomingAppointment = {
   appointmentId: string;
@@ -115,6 +118,12 @@ const STATUS_CONFIG: Record<
       "bg-emerald-50 text-emerald-700 border border-emerald-200",
     dot: "bg-emerald-500 animate-pulse",
   },
+  "awaiting-notes": {
+    label: "Awaiting Notes",
+    color:
+      "bg-violet-50 text-violet-700 border border-violet-200",
+    dot: "bg-violet-500",
+  },
   completed: {
     label: "Completed",
     color:
@@ -132,6 +141,8 @@ const STATUS_CONFIG: Record<
 function isAppointmentTimePast(
   dateStr: string,
   timeStr: string,
+  slotDurationMin: number,
+  bufferMin: number,
 ): boolean {
   const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
   if (!match) {
@@ -153,7 +164,13 @@ function isAppointmentTimePast(
     Number(minuteRaw),
   );
 
-  return appointmentDate.getTime() < Date.now();
+  // An appointment stays active for its full window — start time plus the
+  // practitioner's configured slot duration and buffer — not just until the
+  // scheduled start time is reached.
+  const windowEnd =
+    appointmentDate.getTime() + (slotDurationMin + bufferMin) * 60_000;
+
+  return windowEnd < Date.now();
 }
 
 export default function ProDashboardPage() {
@@ -161,13 +178,15 @@ export default function ProDashboardPage() {
   const { user } = useAuth();
 
   // ── Core practitioner data ──────────────────────────────────────────────────
-  const { data: practitioner, loading: practLoading } = usePractitioner(user?.id);
+  const practitionerKey = useActingPractitionerKey(user);
+  const { data: practitioner, loading: practLoading } = usePractitioner(practitionerKey);
   const { data: upcomingCalls } = usePractitionerUpcomingCalls(user?.id);
 
   const doctorName     = practitioner?.name ?? user?.name ?? "Practitioner";
   const doctorInitials = doctorName.split(" ").filter((w: string) => w).map((w: string) => w[0]).join("").slice(0, 2).toUpperCase();
 
-  const [isOnline, setIsOnline] = useState(true);
+  // Single source of truth for "Accepting bookings" + first-time setup gate.
+  const { data: availabilityState, refetch: refetchAvailabilityState } = useAvailabilityState(Boolean(user?.id));
   const [upcomingTab, setUpcomingTab] =
     useState<"today" | "future">("today");
   const [queueFilter, setQueueFilter] =
@@ -200,8 +219,80 @@ export default function ProDashboardPage() {
 
   // ── Queue for selected date ─────────────────────────────────────────────────
   // usePractitionerQueue expects the practitioners table PK (practitioner?.id).
-  const { data: rawQueuePatients, loading: queueLoading } =
+  const { data: rawQueuePatients, loading: queueLoading, refetch: refetchQueue } =
     usePractitionerQueue(practitioner?.id, selectedDate);
+  const [startingConsultId, setStartingConsultId] = useState<string | null>(null);
+  const [markingArrivedId, setMarkingArrivedId] = useState<string | null>(null);
+
+  // Closing an arrived in-clinic appointment that won't be seen today.
+  const [closingPatient, setClosingPatient] = useState<QueuePatient | null>(null);
+  const [closeReason, setCloseReason] = useState<ClinicCloseReason>("doctor_unavailable");
+  const [isClosing, setIsClosing] = useState(false);
+
+  const closeArrivedAppointment = async () => {
+    if (!closingPatient) return;
+    setIsClosing(true);
+    try {
+      await apiClient(
+        `/api/appointments?action=close-arrived&appointmentId=${encodeURIComponent(closingPatient.appointmentId)}`,
+        { method: "PATCH", body: JSON.stringify({ reason: closeReason }) },
+      );
+      setClosingPatient(null);
+    } catch (closeError) {
+      alert(closeError instanceof Error ? closeError.message : "Unable to close this appointment");
+    } finally {
+      setIsClosing(false);
+      refetchQueue();
+    }
+  };
+
+  // Reception marks an in-clinic patient as arrived: they then wait for the
+  // doctor and are no longer missed at the slot cutoff.
+  const markArrived = async (patient: QueuePatient) => {
+    setMarkingArrivedId(patient.appointmentId);
+    try {
+      await apiClient(
+        `/api/appointments?action=mark-arrived&appointmentId=${encodeURIComponent(patient.appointmentId)}`,
+        { method: "PATCH" },
+      );
+    } catch (arrivedError) {
+      alert(arrivedError instanceof Error ? arrivedError.message : "Unable to mark this patient as arrived");
+    } finally {
+      setMarkingArrivedId(null);
+      refetchQueue();
+    }
+  };
+
+  const openConsultForm = async (patient: QueuePatient) => {
+    await setNavContext("patient", {
+      patientId: patient.id,
+      appointmentId: patient.appointmentId,
+    });
+    router.push("/pro/patient");
+  };
+
+  // Starting an in-clinic consult checks the patient in (in session), so the
+  // slot can no longer be marked missed while the doctor writes notes.
+  const startConsult = async (patient: QueuePatient) => {
+    if (patient.mode !== "clinic" || patient.status === "in-session") {
+      await openConsultForm(patient);
+      return;
+    }
+
+    setStartingConsultId(patient.appointmentId);
+    try {
+      await apiClient(
+        `/api/appointments?action=start-consult&appointmentId=${encodeURIComponent(patient.appointmentId)}`,
+        { method: "PATCH" },
+      );
+      await openConsultForm(patient);
+    } catch (startError) {
+      alert(startError instanceof Error ? startError.message : "Unable to start this consultation");
+      refetchQueue();
+    } finally {
+      setStartingConsultId(null);
+    }
+  };
   const queuePatients: QueuePatient[] = rawQueuePatients ?? [];
 
   // Status (waiting/checked-in/in-session/completed/missed) is decided
@@ -226,10 +317,18 @@ export default function ProDashboardPage() {
   // ── Upcoming appointments (today + future) ──────────────────────────────────
   const { data: rawUpcoming, loading: upcomingLoading } =
     usePractitionerUpcomingAppointments(practitioner?.id);
+  const slotDurationMin = practitioner?.slotDuration ?? 20;
+  const bufferMin = practitioner?.bufferMin ?? 0;
   const upcomingAppointments: PractitionerUpcomingAppointment[] = (
     rawUpcoming ?? []
   ).filter(
-    (appointment) => !isAppointmentTimePast(appointment.date, appointment.time),
+    (appointment) =>
+      !isAppointmentTimePast(
+        appointment.date,
+        appointment.time,
+        slotDurationMin,
+        bufferMin,
+      ),
   );
 
   // Split into today vs future.
@@ -438,21 +537,48 @@ export default function ProDashboardPage() {
               Edit Schedule
             </Link>
 
-            {/* Online toggle */}
-            <div className="flex items-center gap-3 bg-[#F8FAFC] px-4 py-3 rounded-[12px] border border-gray-100">
-              <span className="text-sm font-semibold text-gray-600">{isOnline ? "Online" : "Offline"}</span>
-              <button
-                type="button"
-                onClick={() => setIsOnline((online) => !online)}
-                className={cn("relative w-12 h-6 rounded-full transition-all shadow-inner", isOnline ? "bg-emerald-500" : "bg-gray-300")}
-                aria-label={isOnline ? "Go offline" : "Go online"}
-                aria-pressed={isOnline}
-              >
-                <div className={cn("absolute top-1 w-4 h-4 rounded-full bg-white shadow-sm transition-all", isOnline ? "left-7" : "left-1")} />
-              </button>
-            </div>
+            {/* Accepting-bookings switch (same state as the Availability page) */}
+            <AcceptingBookingsSwitch state={availabilityState} onChanged={refetchAvailabilityState} />
           </div>
         </div>
+
+        {/* ── First-time setup: insist on availability before going live ── */}
+        {availabilityState && !availabilityState.configured && (
+          <div className="mb-8 flex flex-col gap-4 rounded-[16px] border border-amber-200 bg-amber-50 p-5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-4">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-100">
+                <Calendar className="h-5 w-5 text-amber-700" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-amber-900">Set your availability to start receiving patients</h3>
+                <p className="mt-0.5 text-sm text-amber-800">
+                  Patients can&apos;t see or book you yet. We&apos;ve pre-filled Mon–Sat, 9 AM – 5 PM with a 1–2 PM break — review and save it to go live.
+                </p>
+              </div>
+            </div>
+            <Link
+              href="/pro/availability"
+              className="shrink-0 rounded-xl bg-amber-600 px-5 py-2.5 text-center text-sm font-bold text-white shadow-sm hover:bg-amber-700"
+            >
+              Set availability
+            </Link>
+          </div>
+        )}
+
+        {/* ── Bookings paused: queue stays visible, only new bookings stop ── */}
+        {availabilityState?.configured && !availabilityState.acceptingBookings && (
+          <div className="mb-8 flex items-start gap-4 rounded-[16px] border border-gray-200 bg-gray-50 p-5">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gray-100">
+              <Clock className="h-5 w-5 text-gray-500" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-gray-900">New bookings are paused</h3>
+              <p className="mt-0.5 text-sm text-gray-600">
+                You&apos;re hidden from patients. Appointments you already have are still listed below. Switch &quot;Accepting bookings&quot; back on when you&apos;re ready.
+              </p>
+            </div>
+          </div>
+        )}
 
         {upcomingCalls && upcomingCalls.length > 0 && (
           <div className="mb-8 bg-emerald-50 border border-emerald-200 rounded-[16px] p-5 flex items-center justify-between">
@@ -475,24 +601,7 @@ export default function ProDashboardPage() {
           </div>
         )}
 
-        {/* ── Offline state ─────────────────────────────────────────────── */}
-        {!isOnline ? (
-          <div className="flex flex-col items-center justify-center h-80 bg-white rounded-[16px] border border-[#E5E7EB] shadow-[0_2px_8px_rgba(0,0,0,0.04)] text-center">
-            <div className="w-20 h-20 rounded-full bg-gray-50 flex items-center justify-center mb-5 border border-gray-100">
-              <Clock className="w-8 h-8 text-gray-400" />
-            </div>
-            <p className="text-xl font-bold text-gray-900 mb-2">You are currently offline</p>
-            <p className="text-sm text-gray-500 leading-relaxed max-w-sm mb-6">
-              Toggle online to start receiving new booking requests and manage your patient queue.
-            </p>
-            <button
-              onClick={() => setIsOnline(true)}
-              className="px-8 py-3 bg-indigo-600 text-white rounded-xl text-sm font-bold hover:bg-indigo-700 shadow-[0_4px_12px_rgb(79,70,229,0.25)] transition-all"
-            >
-              Go Online Now
-            </button>
-          </div>
-        ) : (
+        {(
           <>
             {/* ── Stats cards (scoped to the selected day) ────────────── */}
             <div className="grid grid-cols-2 gap-5 mb-8">
@@ -634,6 +743,11 @@ export default function ProDashboardPage() {
                                     <p className="text-sm text-gray-600 truncate">{patient.reason || "No specific reason provided"}</p>
                                     <div className="flex items-center gap-3 mt-2 text-xs font-medium text-gray-500">
                                       <span className="flex items-center gap-1.5"><Clock className="w-3.5 h-3.5"/> {patient.time}</span>
+                                      {patient.mode === "clinic" && patient.status === "checked-in" && (
+                                        <span className="text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded">
+                                          Arrived · waiting {patient.waitMins} min
+                                        </span>
+                                      )}
                                       {patient.abha && (
                                         <span className="text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded">ABHA ✓</span>
                                       )}
@@ -650,7 +764,12 @@ export default function ProDashboardPage() {
                                   </div>
 
                                   {patient.status === "missed" && (
-                                    <div className="flex gap-2">
+                                    <div className="flex flex-col sm:items-end gap-2">
+                                      {patient.missedBy && (
+                                        <span className="text-xs font-semibold text-red-600">
+                                          {patient.patientLeft ? "Patient left before the consultation" : MISSED_BY_LABEL_FOR_DOCTOR[patient.missedBy]}
+                                        </span>
+                                      )}
                                       <span
                                         className="inline-flex items-center justify-center rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-400 bg-gray-50 cursor-not-allowed"
                                         aria-disabled="true"
@@ -661,9 +780,23 @@ export default function ProDashboardPage() {
                                     </div>
                                   )}
 
-                                  {isPending && (
+                                  {patient.status === "awaiting-notes" && (
+                                    <div className="flex flex-col sm:items-end gap-2">
+                                      <span className="text-xs font-semibold text-violet-600">
+                                        Call ended — add prescription or notes to complete
+                                      </span>
+                                      <button
+                                        onClick={() => void openConsultForm(patient)}
+                                        className="inline-flex items-center justify-center rounded-xl bg-violet-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-violet-700 shadow-sm"
+                                      >
+                                        Add Notes
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {(isPending || patient.status === "in-session") && (
                                       <div className="flex gap-2">
-                                        {selectedDate !== todayStr ? (
+                                        {selectedDate !== todayStr && patient.status !== "in-session" ? (
                                           <span
                                             className="inline-flex items-center justify-center rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-400 bg-gray-50 cursor-not-allowed"
                                             aria-disabled="true"
@@ -671,18 +804,49 @@ export default function ProDashboardPage() {
                                             Consult
                                           </span>
                                         ) : (
-                                          <button
-                                            onClick={async () => {
-                                              await setNavContext("patient", {
-                                                patientId: patient.id,
-                                                appointmentId: patient.appointmentId,
-                                              });
-                                              router.push("/pro/patient");
-                                            }}
-                                            className="inline-flex items-center justify-center rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50"
-                                          >
-                                            Consult
-                                          </button>
+                                          <div className="flex items-center gap-2">
+                                            {patient.mode === "video" && (
+                                              <button
+                                                onClick={async () => {
+                                                  await setNavContext("video", {
+                                                    appointmentId: patient.appointmentId,
+                                                  });
+                                                  router.push("/waiting-room");
+                                                }}
+                                                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 shadow-sm"
+                                              >
+                                                <Video className="w-3.5 h-3.5" />
+                                                {patient.status === "in-session" ? "Rejoin Video" : "Start Video"}
+                                              </button>
+                                            )}
+                                            {patient.mode === "clinic" && patient.status === "waiting" && (
+                                              <button
+                                                onClick={() => void markArrived(patient)}
+                                                disabled={markingArrivedId === patient.appointmentId}
+                                                className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-indigo-700 shadow-sm disabled:opacity-50"
+                                              >
+                                                {markingArrivedId === patient.appointmentId ? "Marking…" : "Mark Arrived"}
+                                              </button>
+                                            )}
+                                            <button
+                                              onClick={() => void startConsult(patient)}
+                                              disabled={startingConsultId === patient.appointmentId}
+                                              className="inline-flex items-center justify-center rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 disabled:opacity-50"
+                                            >
+                                              {startingConsultId === patient.appointmentId ? "Starting…" : "Consult"}
+                                            </button>
+                                            {patient.mode === "clinic" && patient.status === "checked-in" && (
+                                              <button
+                                                onClick={() => {
+                                                  setCloseReason("doctor_unavailable");
+                                                  setClosingPatient(patient);
+                                                }}
+                                                className="inline-flex items-center justify-center rounded-xl border border-red-200 px-4 py-2 text-sm font-semibold text-red-600 transition-colors hover:bg-red-50"
+                                              >
+                                                Close
+                                              </button>
+                                            )}
+                                          </div>
                                         )}
 
                                       </div>
@@ -863,6 +1027,61 @@ export default function ProDashboardPage() {
           </>
         )}
       </div>
+
+      {closingPatient && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h3 className="text-lg font-bold text-gray-900">Close this appointment?</h3>
+            <p className="mt-1 text-sm text-gray-600">
+              {closingPatient.name} has arrived but won&apos;t be seen today. The appointment will be marked missed and the patient will be notified.
+            </p>
+
+            <div className="mt-4 space-y-2">
+              {([
+                { value: "doctor_unavailable", label: "Doctor not available", hint: "The patient is not at fault and is asked to rebook." },
+                { value: "patient_left", label: "Patient left / couldn't wait", hint: "The patient left before the consultation." },
+              ] as const).map((option) => (
+                <label
+                  key={option.value}
+                  className={cn(
+                    "flex cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 transition-colors",
+                    closeReason === option.value ? "border-indigo-300 bg-indigo-50" : "border-gray-200 hover:bg-gray-50",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="close-reason"
+                    className="mt-1 accent-indigo-600"
+                    checked={closeReason === option.value}
+                    onChange={() => setCloseReason(option.value)}
+                  />
+                  <span>
+                    <span className="block text-sm font-semibold text-gray-900">{option.label}</span>
+                    <span className="block text-xs text-gray-500">{option.hint}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                onClick={() => setClosingPatient(null)}
+                disabled={isClosing}
+                className="rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => void closeArrivedAppointment()}
+                disabled={isClosing}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+              >
+                {isClosing ? "Closing…" : "Close appointment"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

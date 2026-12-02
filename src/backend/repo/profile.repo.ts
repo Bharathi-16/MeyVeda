@@ -1,4 +1,5 @@
 import { SupabaseClient } from "@supabase/supabase-js";
+import { resolveActiveFeeRupees } from "@/lib/fee";
 import { AppError } from "@/shared/api/api-error";
 
 export type ProfileEntity = {
@@ -24,6 +25,11 @@ export type ProfileEntity = {
   clinicName?: string | null;
   clinicAddress?: string | null;
   state?: string | null;
+  hprId?: string | null;
+  specializations?: string[];
+  qualifications?: string[];
+  languages?: string[];
+  feeRupees?: number;
 };
 
 export type UpdateProfileFields = {
@@ -215,6 +221,12 @@ export class ProfileRepository {
         clinic_hospital_name,
         clinic_hospital_address,
         experience_years,
+        hpr_id,
+        specializations,
+        qualifications,
+        languages,
+        base_video_fee,
+        base_clinic_fee,
         user:users (
           id,
           mobile,
@@ -273,6 +285,14 @@ export class ProfileRepository {
       clinicName: practitioner.clinic_hospital_name ?? "",
       clinicAddress: practitioner.clinic_hospital_address ?? "",
       experience: practitioner.experience_years ?? null,
+      hprId: (practitioner as { hpr_id?: string | null }).hpr_id ?? null,
+      specializations: (practitioner as { specializations?: string[] | null }).specializations ?? [],
+      qualifications: (practitioner as { qualifications?: string[] | null }).qualifications ?? [],
+      languages: (practitioner as { languages?: string[] | null }).languages ?? [],
+      feeRupees: resolveActiveFeeRupees(
+        (practitioner as { base_video_fee?: number | null }).base_video_fee,
+        (practitioner as { base_clinic_fee?: number | null }).base_clinic_fee,
+      ),
     };
   }
 

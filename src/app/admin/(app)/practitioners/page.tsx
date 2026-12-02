@@ -226,7 +226,8 @@ export default function AdminPractitionersPage() {
 
   function practiceDisplay(p: any) {
     const clinicsList = p.clinic_practitioners ?? [];
-    if (clinicsList.length === 0) return "—";
+    // Self-registered doctors keep their own clinic on the practitioner row.
+    if (clinicsList.length === 0) return p.clinic_hospital_name || "—";
     return clinicsList.map((cp: any) => cp.clinic?.name).filter(Boolean).join(", ");
   }
 
@@ -340,7 +341,7 @@ export default function AdminPractitionersPage() {
                   const spec = (p.specializations ?? [])[0] ?? (p.disciplines ?? [])[0] ?? "General";
                   const qual = (p.qualifications ?? [])[0] ?? "—";
                   const practiceType = (p.clinic_practitioners?.length > 0) ? "hospital" : "independent";
-                  const city = p.clinic_practitioners?.[0]?.clinic?.city ?? "—";
+                  const city = p.clinic_practitioners?.[0]?.clinic?.city || p.city || "—";
                   return (
                     <tr key={p.id} className="hover:bg-background transition-colors">
                       <td className="px-5 py-3.5">
@@ -358,7 +359,7 @@ export default function AdminPractitionersPage() {
                         <p className="text-foreground">{spec}</p>
                         <p className="text-[10px] text-muted-foreground">{qual}</p>
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-xs text-muted-foreground">{p.hpr_id ?? "—"}</td>
+                      <td className="px-4 py-3.5 font-mono text-xs text-muted-foreground">{p.hpr_id || "—"}</td>
                       <td className="px-4 py-3.5">
                         <span className={cn("text-[10px] font-semibold px-2 py-0.5 rounded-full", PRACTICE_STYLE[practiceType])}>
                           {PRACTICE_LABEL[practiceType]}
