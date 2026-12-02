@@ -616,7 +616,14 @@ export class ConsultationRepository {
       }
     });
 
-    return upcomingCalls
+    // A fixed session also creates a real appointment (see the consultation save
+    // above). The "[Upcoming Session Fixed: ...]" text stays in the prescription
+    // even after that appointment is cancelled, so drop a session whose matching
+    // appointment(s) are all cancelled. Sessions with no appointment at all
+    // (older prescriptions) keep showing as before.
+    const activeCalls = await this.withoutCancelledSessions(supabase, upcomingCalls, get24H);
+
+    return activeCalls
       .sort((a, b) => {
         const dateA = new Date(`${a.date}T${get24H(a.time)}`).getTime();
         const dateB = new Date(`${b.date}T${get24H(b.time)}`).getTime();
@@ -651,6 +658,43 @@ export class ConsultationRepository {
           isoDateTime: `${call.date}T${get24H(call.time)}`
         };
       });
+  }
+
+  private static async withoutCancelledSessions(
+    supabase: any,
+    calls: any[],
+    get24H: (t: string) => string,
+  ): Promise<any[]> {
+    if (calls.length === 0) return calls;
+
+    const patientIds = Array.from(new Set(calls.map((c) => c.patientId).filter(Boolean)));
+    const dates = Array.from(new Set(calls.map((c) => c.date).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))));
+    if (patientIds.length === 0 || dates.length === 0) return calls;
+
+    const { data: appts, error } = await supabase
+      .from("appointments")
+      .select("patient_id, practitioner_id, doctor_profile_id, scheduled_date, scheduled_time, status")
+      .in("patient_id", patientIds)
+      .in("scheduled_date", dates);
+
+    if (error) {
+      // Better to show a session than to hide one by mistake.
+      console.error("[ConsultationRepository] Session status lookup failed:", error.message);
+      return calls;
+    }
+
+    return calls.filter((call) => {
+      const time = get24H(call.time).slice(0, 5);
+      const matches = (appts ?? []).filter(
+        (a: any) =>
+          a.patient_id === call.patientId &&
+          (a.practitioner_id === call.practitionerId || a.doctor_profile_id === call.practitionerId) &&
+          a.scheduled_date === call.date &&
+          String(a.scheduled_time ?? "").slice(0, 5) === time,
+      );
+      if (matches.length === 0) return true;
+      return matches.some((a: any) => a.status !== "cancelled");
+    });
   }
 
   static async getPatientIntakeDetails(id: string, appointmentId?: string | null): Promise<any> {
